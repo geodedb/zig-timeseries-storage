@@ -1,116 +1,49 @@
-# Pre-commit configuration
-# https://pre-commit.com/
-
+minimum_pre_commit_version: '4.6.0'
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
 default_stages: [pre-commit]
 fail_fast: false
+exclude: |
+  (?x)^(
+    vendor/|
+    legacy/|
+    dist/|
+    build/|
+    node_modules/|
+    .*/.terraform/|
+    .*/zig-cache/|
+    .*/zig-out/
+  )
 
 repos:
-  # Standard pre-commit hooks
-- repo: https://github.com/pre-commit/pre-commit-hooks
-  rev: v5.0.0
-  hooks:
-  - id: trailing-whitespace
-    exclude: ^\.gitlab/
-  - id: end-of-file-fixer
-    exclude: ^\.gitlab/
-  - id: mixed-line-ending
-    args: [--fix=lf]
-  - id: check-yaml
-    args: [--unsafe]
-  - id: check-json
-  - id: check-toml
-  - id: check-xml
-  - id: check-added-large-files
-    args: [--maxkb=1024]
-  - id: check-merge-conflict
-  - id: check-executables-have-shebangs
-  - id: check-shebang-scripts-are-executable
-  - id: detect-private-key
-
-  # Shell linting
-- repo: https://github.com/shellcheck-py/shellcheck-py
-  rev: v0.10.0.1
-  hooks:
-  - id: shellcheck
-    args: [--severity=error]
-
-  # Markdown linting
-- repo: https://github.com/igorshubovych/markdownlint-cli
-  rev: v0.43.0
-  hooks:
-  - id: markdownlint
-    args: [--config, .markdownlint.json]
-    exclude: ^CHANGELOG\.md$
-
-  # YAML formatting
-- repo: https://github.com/macisamuele/language-formatters-pre-commit-hooks
-  rev: v2.14.0
-  hooks:
-  - id: pretty-format-yaml
-    args: [--autofix, --indent, '2']
-    exclude: ^\.gitlab-ci\.yml$
-
-  # Conventional commits
-- repo: https://github.com/commitizen-tools/commitizen
-  rev: v4.1.0
-  hooks:
-  - id: commitizen
-    stages: [commit-msg]
-
-  # Local Zig hooks — pin to the project's zig version via mise so local
-  # zig-build and zig-fmt do not drift when the host's default zig differs.
-- repo: local
-  hooks:
-  - id: zig-fmt
-    name: zig fmt (check)
-    entry: mise x zig@0.16.0 -- zig fmt --check
-    language: system
-    files: \.zig$
-    pass_filenames: false
-    args: [src/, tests/, examples/, benchmarks/, build.zig]
-
-  - id: zig-build
-    name: zig build (check)
-    entry: mise x zig@0.16.0 -- zig build check
-    language: system
-    pass_filenames: false
-    files: \.zig$
-
-  - id: zig-test
-    name: zig test
-    entry: mise x zig@0.16.0 -- zig build test
-    language: system
-    pass_filenames: false
-    files: \.zig$
-    stages: [pre-push]
-
-  - id: check-todos
-    name: check TODOs
-    entry: >
-      bash -c 'if grep -rn "TODO\|FIXME\|HACK\|XXX" src/ tests/
-      --include="*.zig" 2>/dev/null; then echo "Warning: Found
-      TODO/FIXME markers"; fi; exit 0'
-    language: system
-    pass_filenames: false
-    verbose: true
-
-- repo: local
-  hooks:
-  - id: detect-diamond-deps
-    name: detect diamond deps in build.zig.zon
-    entry: uvx --refresh --from git+https://gitlab.com/devnw/zig/zig-tool detect-diamond-deps
-    language: system
-    files: ^build\.zig\.zon$
-    pass_filenames: false
-  - id: check-version-tag
-    name: release tag matches build.zig.zon version
-    entry: uvx --refresh --from git+https://gitlab.com/devnw/zig/zig-tool zig-tool check-version-tag
-    language: system
-    stages: [pre-push]
-    pass_filenames: false
-    always_run: true
-ci:
-  autofix_prs: true
-  autofix_commit_msg: '[pre-commit.ci] auto fixes'
-  autoupdate_schedule: weekly
-  skip: [zig-fmt, zig-build, zig-test]
+  - repo: git@gitlab.com:devnw/utility-projects/org-pre-commit-hooks
+    rev: v0.1.5
+    hooks:
+      - id: org-trailing-whitespace
+      - id: org-end-of-file-fixer
+      - id: org-mixed-line-ending
+        args: ["--fix=lf"]
+      - id: org-check-yaml
+      - id: org-check-json
+      - id: org-check-toml
+      - id: org-check-xml
+      - id: org-check-merge-conflict
+      - id: org-check-case-conflict
+      - id: org-check-symlinks
+      - id: org-check-shebang-scripts-are-executable
+      - id: org-check-executables-have-shebangs
+      - id: org-check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: org-detect-private-key
+      - id: org-check-todos
+      - id: org-conventional-commit
+      - id: org-conventional-branch
+      - id: org-shellcheck
+      - id: org-shfmt
+      - id: org-markdownlint-cli2
+      - id: org-make-pre-commit
+      - id: org-zig-fmt
+      - id: org-zig-build
+      - id: org-zig-test
+      - id: org-zig-detect-diamond-deps
+      - id: org-zig-check-version-tag
+      - id: org-gitlab-ci-lint
