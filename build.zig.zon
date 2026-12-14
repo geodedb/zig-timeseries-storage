@@ -1,16 +1,16 @@
 .{
     .name = .timeseries_storage,
-    .version = "0.2.25",
+    .version = "0.2.26",
     .fingerprint = 0x2bf0366724c10ce7,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .wal = .{
-            .url = "git+https://gitlab.com/devnw/zig/wal.git?ref=v0.1.27#e8d1c51ea00e7788fe950e6f3251c48e8852d2bc",
-            .hash = "wal-0.1.27-EqPqpqU_CAB-RfhJaHAM2nOpRpSxl6sykpzcdKXPuKpd",
+            .url = "git+https://gitlab.com/devnw/zig/wal.git?ref=v0.1.28#3cf6cccb071df37cba1b471d82686da595c2ae8b",
+            .hash = "wal-0.1.28-EqPqpqU_CAA9ez_Wp9n7hHjyr-oYl8_g_hChyjadx--X",
         },
         .uuid = .{
-            .url = "git+https://gitlab.com/devnw/zig/uuid.git?ref=v0.1.10#5547a8a0d86c67315d292f81411f6237ee61cf5c",
-            .hash = "uuid-0.1.10-tL1iroznHACRKPV4rc3sSf8tJtvHw8VfF-Btd4F1giHh",
+            .url = "git+https://gitlab.com/devnw/zig/uuid.git?ref=v0.1.11#517b5d4558e4e4b2d21a9e60e41300fa25534258",
+            .hash = "uuid-0.1.11-tL1irtrnHADUw5wljL5_GyoQWf9B8sBeeetT_CFG0BhK",
         },
         .thread_pool = .{
             // LOCKSTEP with geode: geode passes its own *ThreadPool into
