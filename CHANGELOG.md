@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI/CD pipeline
 - Documentation
 
+## [0.2.26] - 2026-12-14
+
+### Changed
+
+- Converge WAL on v0.1.28 and UUID on v0.1.11 for SONNY-6477.
+
 ## [0.2.25] - 2026-11-17
 
 ### Changed
