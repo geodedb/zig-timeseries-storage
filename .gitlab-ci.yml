@@ -15,29 +15,6 @@
 # pass. Trigger cross-OS runs by setting RUN_CROSS_OS=true or by
 # scheduling / merging to the default branch.
 
-# Cancel in-flight pipelines on new commits for everything except
-# release-producing runs (tag pipelines and default-branch pipelines,
-# which feed `release-semantic`). All jobs default to interruptible so
-# the auto-cancel actually kicks in; opt out per-job when needed.
-workflow:
-  auto_cancel:
-    on_new_commit: interruptible
-  rules:
-    - if: '$CI_COMMIT_TAG'
-      auto_cancel:
-        on_new_commit: none
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-  # SRE-194: validation pipelines fail fast on the first blocking job failure;
-  # these rules admit only what the next rule already admits.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      auto_cancel:
-        on_job_failure: all
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
-      when: never
-    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
-      auto_cancel:
-        on_job_failure: all
-    - when: always
 
 default:
   interruptible: true
@@ -52,49 +29,37 @@ default:
   # The Linux runner ("Lab Servers", id 52789722) carries `linux` in
   # addition to `company`; require it explicitly so only Linux-capable
   # runners are eligible.
-  tags:
-    - company
-    - linux
-    - x86
-  # Share Zig's local cache (build artifacts + fetched deps) across
-  # jobs on the same branch. `key` is the branch slug so feature
-  # branches do not contaminate each other's caches; `policy:
-  # pull-push` lets every job reuse the cache and push updates back
-  # for the next job. The `.zig-cache/` directory is the only thing
-  # we need to round-trip: it holds compiled object files and the
-  # fetched contents of build.zig.zon dependencies (wal, uuid,
-  # thread_pool), so re-runs avoid re-cloning and re-compiling the
-  # dep set.
-  cache:
-    key: "$CI_COMMIT_REF_SLUG"
-    paths:
-      - .zig-cache/
-    policy: pull-push
-
+  tags: [container-build, linux, amd64]
 include:
-  # Security scanning
-  - component: gitlab.com/devnw/ci-catalog/security-gitleaks@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
     inputs:
-      tags: ["company", "linux", "x86"]
+      image: registry.devnw.com/platform/ci-catalog/signing@sha256:405efbbaeddf74d176b399ac470d574eb92e548b2d5481f0897c50c559df798c
+  - project: platform/ci-catalog
+    file: /workflow.yml
+    ref: v1.64.2
+  # Security scanning
+  - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.58.0
+    inputs:
+      tags: [container-build, linux, amd64]
 
   # SBOM
-  - component: gitlab.com/devnw/ci-catalog/sbom-generate@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
-  - component: gitlab.com/devnw/ci-catalog/sbom-scan@aad997d40e358eeef7ec943f761498341c37c724
+      tags: [container-build, linux, amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
 
   # Release
-  - component: gitlab.com/devnw/ci-catalog/release-semantic@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
       release_auth: job_token
 
   # Zig formatting (Linux).
-  - component: gitlab.com/devnw/ci-catalog/zig-format@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       paths: "src/ tests/ examples/ benchmarks/"
 
@@ -105,75 +70,75 @@ include:
   # was shell-split into two args and resolved to only the `check`
   # step under the catalog wrapper, so no artifact was actually being
   # produced or verified.
-  - component: gitlab.com/devnw/ci-catalog/zig-build@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-build@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
       stage: build
       zig_version: "0.16.0"
       build_options: "build"
 
   # Zig tests — Linux matrix across optimize modes + integration + stress.
-  - component: gitlab.com/devnw/ci-catalog/zig-test@2364ffad921af103e8512e3bd6c76ad70f3a1018
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.59.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       job_suffix: "-unit-debug"
       test_step: "test"
       optimize: "Debug"
-  - component: gitlab.com/devnw/ci-catalog/zig-test@2364ffad921af103e8512e3bd6c76ad70f3a1018
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.59.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       job_suffix: "-unit-releasesafe"
       test_step: "test"
       optimize: "ReleaseSafe"
-  - component: gitlab.com/devnw/ci-catalog/zig-test@2364ffad921af103e8512e3bd6c76ad70f3a1018
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.59.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       job_suffix: "-unit-releasefast"
       test_step: "test"
       optimize: "ReleaseFast"
-  - component: gitlab.com/devnw/ci-catalog/zig-test@2364ffad921af103e8512e3bd6c76ad70f3a1018
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.59.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       job_suffix: "-unit-releasesmall"
       test_step: "test"
       optimize: "ReleaseSmall"
-  - component: gitlab.com/devnw/ci-catalog/zig-test@2364ffad921af103e8512e3bd6c76ad70f3a1018
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.59.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       job_suffix: "-integration"
       test_step: "test-integration"
-  - component: gitlab.com/devnw/ci-catalog/zig-test@2364ffad921af103e8512e3bd6c76ad70f3a1018
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.59.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       job_suffix: "-stress"
       test_step: "test-stress"
 
   # Zig build + tests on macOS (gated).
-  - component: gitlab.com/devnw/ci-catalog/zig-build-macos@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-build-macos@v1.58.0
     inputs:
       tags: [dedicated, macos, arm]
       zig_version: "0.16.0"
       build_step: "build"
       build_options: "check"
-  - component: gitlab.com/devnw/ci-catalog/zig-test-macos@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-macos@v1.58.0
     inputs:
       tags: [dedicated, macos, arm]
       zig_version: "0.16.0"
       job_suffix: "-unit"
       test_step: "test"
-  - component: gitlab.com/devnw/ci-catalog/zig-test-macos@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-macos@v1.58.0
     inputs:
       tags: [dedicated, macos, arm]
       zig_version: "0.16.0"
       job_suffix: "-integration"
       test_step: "test-integration"
-  - component: gitlab.com/devnw/ci-catalog/zig-test-macos@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-macos@v1.58.0
     inputs:
       tags: [dedicated, macos, arm]
       zig_version: "0.16.0"
@@ -183,33 +148,33 @@ include:
   # Zig build + tests on Windows (gated). tags override routes these to
   # the self-hosted company Windows runner group; remove the override
   # once ci-catalog >v1.22.0 lands and bakes the new default in.
-  - component: gitlab.com/devnw/ci-catalog/zig-build-windows@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-build-windows@v1.58.0
     inputs:
       zig_version: "0.16.0"
       build_step: "build"
       build_options: "check"
       tags: ["company", "windows"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test-windows@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-windows@v1.58.0
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit"
       test_step: "test"
       tags: ["company", "windows"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test-windows@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-windows@v1.58.0
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-integration"
       test_step: "test-integration"
       tags: ["company", "windows"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test-windows@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-windows@v1.58.0
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-stress"
       test_step: "test-stress"
       tags: ["company", "windows"]
-  - component: gitlab.com/devnw/ci-catalog/zig-version-tag-check@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: [container-build, linux, amd64]
 
 variables:
   ZIG_VERSION: "0.16.0"
@@ -486,7 +451,7 @@ fips-deps:
     policy: pull-push
   # Pin to x86: fips-deps hands a compiled OpenSSL to test-fips as an
   # artifact, so both jobs must run on the same CPU architecture.
-  tags: [company, linux, x86]
+  tags: [container-build, linux, amd64]
   variables:
     OPENSSL_PREFIX: "$CI_PROJECT_DIR/.fips-ssl"
   # Provider provisioning uses C/Perl, so this job does not install Zig.
@@ -509,7 +474,7 @@ test-fips:
   stage: test
   # Pin to x86: fips-deps hands a compiled OpenSSL to test-fips as an
   # artifact, so both jobs must run on the same CPU architecture.
-  tags: [company, linux, x86]
+  tags: [container-build, linux, amd64]
   variables:
     OPENSSL_PREFIX: "$CI_PROJECT_DIR/.fips-ssl"
   script:
@@ -524,7 +489,7 @@ test-fips:
 hook-env-regression:
   stage: lint
   image: python:3.15-slim-bookworm
-  tags: [company, linux, x86]
+  tags: [container-build, linux, amd64]
   before_script:
     - apt-get update -qq && apt-get install -y --no-install-recommends git
   script:
