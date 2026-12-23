@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Compaction no longer drops data when a block cannot be decoded. It now fails,
+  returns the error to the caller, keeps every input segment and the manifest as
+  they were, and removes its partial output. The damaged segment is logged and
+  left out of later compactions until the engine is opened again, so the other
+  segments go on compacting and ingest is not affected.
+- `error.DecryptionFailed` and `error.CorruptData` count as segment integrity
+  failures.
+
+### Upgrading
+
+- The on-disk format is unchanged: 0.2.27 opens a store written by this version.
+  Copy the data directory before the first start.
+
 ## [0.2.27] - 2026-12-21
 
 ### Changed

@@ -874,6 +874,9 @@ pub const Engine = struct {
     /// where flush() returned after "some" flush completed rather
     /// than "the flush I scheduled" (Q-REL-010).
     flushes_completed: u64 = 0,
+    /// Segments a merge found damaged, guarded by `mu`. They keep their files
+    /// and are left out of later merges until the engine is opened again.
+    damaged_segments: std.ArrayList(u64) = .empty,
     /// (Vestigial) — superseded by per-call allocation under
     /// P-LOCK-005. The previous P-MEM-003 design reused a single
     /// engine-owned scratch buffer to avoid the per-call allocation,
@@ -1424,6 +1427,7 @@ pub const Engine = struct {
         const wal_dir = self.wal.inner.dir;
         self.wal.deinit();
         wal_dir.close(io);
+        self.damaged_segments.deinit(self.allocator);
         self.man.deinit();
         // P-LOCK-005: heap-allocated active memtable. Tear down the
         // value AND free the allocation. The flushing slot should
@@ -1803,6 +1807,8 @@ pub const Engine = struct {
             error.SegmentFileMissing,
             error.SegmentCorrupted,
             error.BlockCorrupted,
+            error.DecryptionFailed,
+            error.CorruptData,
             error.InvalidMagic,
             error.InvalidFile,
             => {
@@ -2207,6 +2213,7 @@ pub const Engine = struct {
         var l0_count: usize = 0;
         var l1_count: usize = 0;
         for (self.man.segments.items) |seg| {
+            if (self.isDamagedLocked(seg.id)) continue;
             if (seg.level == 0) l0_count += 1 else if (seg.level == 1) l1_count += 1;
         }
         self.mu.unlock(io);
@@ -2371,7 +2378,7 @@ pub const Engine = struct {
             defer self.mu.unlock(io);
 
             for (self.man.segments.items) |seg| {
-                if (seg.level == 0) l0_count += 1;
+                if (seg.level == 0 and !self.isDamagedLocked(seg.id)) l0_count += 1;
             }
             if (l0_count < kL0CompactionThreshold) return;
 
@@ -2415,7 +2422,7 @@ pub const Engine = struct {
             defer self.mu.unlock(io);
 
             for (self.man.segments.items) |seg| {
-                if (seg.level == 1) l1_count += 1;
+                if (seg.level == 1 and !self.isDamagedLocked(seg.id)) l1_count += 1;
             }
             if (l1_count < kL1CompactionThreshold) return;
 
@@ -2479,6 +2486,10 @@ pub const Engine = struct {
     /// OoO writes, regardless of which tiers are being merged.
     ///
     /// Caller MUST hold `self.mu`.
+    fn isDamagedLocked(self: *const Engine, id: u64) bool {
+        return std.mem.indexOfScalar(u64, self.damaged_segments.items, id) != null;
+    }
+
     fn collectOverlappingInputsLocked(
         self: *Engine,
         policy: InputSelection,
@@ -2490,7 +2501,7 @@ pub const Engine = struct {
         var src_max: i64 = std.math.minInt(i64);
         var src_count: usize = 0;
         for (self.man.segments.items) |seg| {
-            if (seg.level == policy.source_level) {
+            if (seg.level == policy.source_level and !self.isDamagedLocked(seg.id)) {
                 try out.append(self.allocator, seg);
                 if (seg.min_ts < src_min) src_min = seg.min_ts;
                 if (seg.max_ts > src_max) src_max = seg.max_ts;
@@ -2509,7 +2520,7 @@ pub const Engine = struct {
         // no-op.
         if (src_count > 0) {
             for (self.man.segments.items) |seg| {
-                if (seg.level <= policy.source_level) continue;
+                if (seg.level <= policy.source_level or self.isDamagedLocked(seg.id)) continue;
                 const overlaps = !(seg.max_ts < src_min or seg.min_ts > src_max);
                 if (overlaps) try out.append(self.allocator, seg);
             }
@@ -2574,7 +2585,21 @@ pub const Engine = struct {
         defer if (enc) |e| self.allocator.free(e.inputs);
 
         var compactor = compaction.Compactor.init(self.allocator, self.pool);
-        const out_points = try compactor.compactSegmentsWithEncryption(paths.items, out_path, enc);
+        const out_points = compactor.compactSegmentsWithEncryption(paths.items, out_path, enc) catch |err| {
+            std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+            if (compactor.damaged) |damage| {
+                const id = input_segs[damage.input].id;
+                if (damage.series_id) |sid| {
+                    std.log.scoped(.timeseries).warn("compaction failed: segment {d} is damaged in series {x}: {s}; its files are kept and it is left out of later compactions", .{ id, sid, @errorName(err) });
+                } else {
+                    std.log.scoped(.timeseries).warn("compaction failed: segment {d} is damaged: {s}; its files are kept and it is left out of later compactions", .{ id, @errorName(err) });
+                }
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                try self.damaged_segments.append(self.allocator, id);
+            }
+            return err;
+        };
 
         // Build the remove-id list for the publish delta. The
         // compaction publish path swaps these out and adds the
@@ -4528,4 +4553,93 @@ test "Engine: missing query segment is an error, not an empty result (SONNY-4883
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     try std.testing.expectError(error.FileNotFound, engine.queryPoints(arena.allocator(), 7, 0, 100));
+}
+
+fn waitForCompactions(engine: *Engine, count: u64) !void {
+    const io = std.testing.io;
+    var tries: usize = 0;
+    while (engine.counters.compaction_count.load(.acquire) < count) : (tries += 1) {
+        if (tries == 1000) return error.CompactionDidNotRun;
+        try std.Io.sleep(io, .{ .nanoseconds = 5 * std.time.ns_per_ms }, .awake);
+    }
+}
+
+fn segmentFiles(dir: std.testing.TmpDir) !usize {
+    const io = std.testing.io;
+    var open = try dir.dir.openDir(io, ".", .{ .iterate = true });
+    defer open.close(io);
+    var it = open.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |entry| n += @intFromBool(std.mem.endsWith(u8, entry.name, ".tsseg"));
+    return n;
+}
+
+fn flushOne(engine: *Engine, series: types.SeriesId, ts: i64) !void {
+    try engine.appendPoints(series, &.{ .{ .ts = ts, .value = 1 }, .{ .ts = ts + 1, .value = 2 } });
+    try engine.flush();
+}
+
+fn damagedSegment(key: ?[32]u8, caller: bool) !void {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const io = std.testing.io;
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+
+    var storage = try Engine.init(allocator, .{ .data_dir = data_dir, .encryption_key = key }, &pool);
+    defer storage.deinit();
+    const engine = &storage;
+
+    try flushOne(engine, 1, 1);
+    const damaged_id = engine.man.segments.items[0].id;
+    const damaged_path = try segment.segmentPath(allocator, data_dir, damaged_id);
+    defer allocator.free(damaged_path);
+    {
+        const file = try std.Io.Dir.cwd().openFile(io, damaged_path, .{ .mode = .read_write });
+        defer file.close(io);
+        // Encrypted: the header's count, which the tag does not cover, so
+        // that the decode fails. Plaintext: the same, which the CRC covers.
+        try file.writePositionalAll(io, &.{ 0, 1, 0, 0 }, 8 + 32);
+    }
+    try flushOne(engine, 2, 10);
+
+    if (caller) {
+        // Reported to the caller, with the inputs and the manifest as they were.
+        try std.testing.expect(std.meta.isError(engine.compactAll()));
+        try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
+        try std.testing.expectEqual(damaged_id, engine.man.segments.items[0].id);
+        try std.testing.expectEqual(@as(usize, 2), try segmentFiles(tmp));
+        for (0..3) |i| try flushOne(engine, 2, @intCast(20 + 10 * i));
+    } else {
+        // Four level-0 segments start the background merge, which fails.
+        for (0..2) |i| try flushOne(engine, 2, @intCast(20 + 10 * i));
+        try waitForCompactions(engine, 1);
+        try std.testing.expectEqual(@as(u64, 1), engine.counters.segment_integrity_failures.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 4), engine.man.segments.items.len);
+        try std.testing.expectEqual(damaged_id, engine.man.segments.items[0].id);
+        try std.testing.expectEqual(@as(usize, 4), try segmentFiles(tmp));
+        try flushOne(engine, 2, 40);
+    }
+
+    // The others compact, the damaged one staying, and nothing runs again
+    // without a new flush.
+    try waitForCompactions(engine, 2);
+    try std.Io.sleep(io, .{ .nanoseconds = 100 * std.time.ns_per_ms }, .awake);
+    try std.testing.expectEqual(@as(u64, 2), engine.counters.compaction_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
+    try std.testing.expectEqual(@as(usize, 2), try segmentFiles(tmp));
+    try std.Io.Dir.cwd().access(io, damaged_path, .{});
+
+    // Ingest goes on.
+    try flushOne(engine, 2, 100);
+}
+
+test "Engine: a damaged segment keeps its files and does not stop other compactions" {
+    try damagedSegment(null, false);
+    try damagedSegment(null, true);
 }

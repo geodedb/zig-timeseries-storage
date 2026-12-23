@@ -35,6 +35,10 @@ const BlockStreamIterator = struct {
     block_idx: usize = 0,
     current_points: []types.Point = &[_]types.Point{},
     pos: usize = 0,
+    /// Why the stream ended early, and on which input. `PointIterator`
+    /// cannot carry it, so the merge looks here when it is done.
+    failed: ?anyerror = null,
+    failed_input: usize = 0,
 
     fn next(self: *BlockStreamIterator) ?types.Point {
         while (true) {
@@ -55,14 +59,9 @@ const BlockStreamIterator = struct {
 
             const blk = self.blocks[self.block_idx];
             self.block_idx += 1;
-            self.current_points = blk.block.decodePoints(self.allocator) catch {
-                // Decode failure on a single block is surfaced as
-                // end-of-stream for the iterator. We deliberately
-                // do NOT plumb errors through the PointIterator
-                // interface — the compactor's existing contract is
-                // best-effort merge; segments that fail to decode
-                // surface their failures via the verifySegments /
-                // CRC32C paths during read.
+            self.current_points = blk.block.decodePoints(self.allocator) catch |err| {
+                self.failed = err;
+                self.failed_input = blk.file_index;
                 return null;
             };
             self.pos = 0;
@@ -130,6 +129,32 @@ pub const Compactor = struct {
     allocator: Allocator,
     pool: *thread_pool.ThreadPool,
     target_block_points: usize = DEFAULT_TARGET_BLOCK_POINTS,
+    /// The input that made the last merge fail, when damage did.
+    damaged: ?Damage = null,
+
+    pub const Damage = struct {
+        /// Index into `input_paths`.
+        input: usize,
+        /// Null when the fault is outside any one series.
+        series_id: ?types.SeriesId,
+    };
+
+    /// Whether `err` says that stored bytes are wrong, so that trying the
+    /// same input again cannot succeed.
+    pub fn isDamage(err: anyerror) bool {
+        return switch (err) {
+            error.BlockCorrupted,
+            error.DecryptionFailed,
+            error.CorruptData,
+            error.BlockTooLarge,
+            error.BlockPointLimitExceeded,
+            error.UnexpectedEOF,
+            error.InvalidMagic,
+            error.InvalidFile,
+            => true,
+            else => false,
+        };
+    }
 
     pub fn init(allocator: Allocator, pool: *thread_pool.ThreadPool) Compactor {
         return .{
@@ -170,7 +195,10 @@ pub const Compactor = struct {
 
         for (input_paths, 0..) |path, i| {
             const in_enc: ?segment.EncryptionContext = if (encryption) |e| e.inputs[i] else null;
-            const reader = try segment.SegmentReader.initWithEncryption(self.allocator, path, in_enc);
+            const reader = segment.SegmentReader.initWithEncryption(self.allocator, path, in_enc) catch |err| {
+                if (isDamage(err)) self.damaged = .{ .input = i, .series_id = null };
+                return err;
+            };
             try readers.append(self.allocator, reader);
         }
 
@@ -188,7 +216,10 @@ pub const Compactor = struct {
 
         for (readers.items, 0..) |*r, i| {
             var block_it = r.iterator();
-            while (try block_it.next()) |blk| {
+            while (block_it.next() catch |err| {
+                if (isDamage(err)) self.damaged = .{ .input = i, .series_id = null };
+                return err;
+            }) |blk| {
                 const gop = try series_blocks.getOrPut(blk.header.series_id);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = std.ArrayList(BlockInfo).empty;
@@ -309,6 +340,12 @@ pub const Compactor = struct {
                 written += out_buf.items.len;
                 out_buf.clearRetainingCapacity();
             }
+        }
+
+        for (stream_iters.items) |si| {
+            const err = si.failed orelse continue;
+            if (isDamage(err)) self.damaged = .{ .input = si.failed_input, .series_id = series_id };
+            return err;
         }
 
         // Flush the tail.
@@ -492,4 +529,48 @@ test "Compactor: dedup collapses same-timestamp entries" {
     }
     // Two same-ts inputs must collapse to one output point.
     try std.testing.expectEqual(@as(usize, 1), total_points);
+}
+
+fn damageBlock(path: []const u8, series_id: types.SeriesId, nth: usize) !void {
+    var reader = try segment.SegmentReader.init(std.testing.allocator, path);
+    defer reader.deinit();
+    var it = reader.iterator();
+    var seen: usize = 0;
+    const offset = while (try it.next()) |blk| {
+        if (blk.header.series_id != series_id) continue;
+        if (seen == nth) break blk.data_offset;
+        seen += 1;
+    } else return error.NoSuchBlock;
+    const io = std.testing.io;
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    defer file.close(io);
+    var byte: [1]u8 = undefined;
+    _ = try file.readPositionalAll(io, &byte, offset);
+    byte[0] ^= 0xff;
+    try file.writePositionalAll(io, &byte, offset);
+}
+
+test "Compactor: a damaged block fails the merge and names the series and input" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [2][128]u8 = undefined;
+    const in = try std.fmt.bufPrint(&buf[0], ".zig-cache/tmp/{s}/1.tsseg", .{&tmp.sub_path});
+    const out = try std.fmt.bufPrint(&buf[1], ".zig-cache/tmp/{s}/2.tsseg", .{&tmp.sub_path});
+    {
+        var w = try segment.SegmentWriter.init(a, in);
+        defer w.deinit();
+        try w.writeBlock(10, &.{ .{ .ts = 1, .value = 1 }, .{ .ts = 2, .value = 2 } });
+        try w.writeBlock(10, &.{ .{ .ts = 3, .value = 3 }, .{ .ts = 4, .value = 4 } });
+        try w.writeBlock(10, &.{ .{ .ts = 5, .value = 5 }, .{ .ts = 6, .value = 6 } });
+        try w.writeBlock(20, &.{.{ .ts = 1, .value = 1 }});
+    }
+    try damageBlock(in, 10, 1);
+
+    var pool = try thread_pool.ThreadPool.init(a, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var compactor = Compactor.init(a, &pool);
+    try std.testing.expectError(error.BlockCorrupted, compactor.compactSegments(&.{in}, out));
+    try std.testing.expectEqual(@as(?types.SeriesId, 10), compactor.damaged.?.series_id);
+    try std.testing.expectEqual(@as(usize, 0), compactor.damaged.?.input);
 }
