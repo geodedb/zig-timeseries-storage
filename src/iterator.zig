@@ -49,6 +49,8 @@ pub const SliceIterator = struct {
     }
 };
 
+/// The points of one segment file as stored: every copy of a timestamp that a
+/// block written by 0.2.27 holds is returned. `Engine.queryPoints` returns one.
 pub const SegmentIterator = struct {
     allocator: Allocator,
     reader: segment.SegmentReader,
@@ -174,8 +176,9 @@ pub const SegmentIterator = struct {
 /// `next()` returns one point per timestamp, in ascending order. Iterators are
 /// added oldest writes first, and each yields its points in ascending `ts`
 /// with a later write after an earlier one. Of the points that share a
-/// timestamp the last one is returned: the newest write. `keep_all` of an
-/// iterator exempts its own points from this.
+/// timestamp the last one is returned: the newest write. Every point of a
+/// `keep_all` iterator is returned as well, before that one, and neither hides
+/// another nor is hidden.
 ///
 /// ## Implementation
 ///
@@ -223,11 +226,14 @@ pub const MergeIterator = struct {
     const HeapEntry = struct {
         point: types.Point,
         iter_index: u32,
+        keep_all: bool,
     };
 
     fn compareHeap(_: void, a: HeapEntry, b: HeapEntry) std.math.Order {
         if (a.point.ts != b.point.ts) return std.math.order(a.point.ts, b.point.ts);
-        // The older iterator first, so that the newer one is popped last.
+        // Points that are all returned come first; then the older iterator
+        // first, so that the newer one is popped last.
+        if (a.keep_all != b.keep_all) return if (a.keep_all) .lt else .gt;
         return std.math.order(a.iter_index, b.iter_index);
     }
 
@@ -294,15 +300,15 @@ pub const MergeIterator = struct {
         self.iters.appendAssumeCapacity(it);
 
         if (head) |pt| {
-            try self.heap.push(self.allocator, .{ .point = pt, .iter_index = idx });
+            try self.heap.push(self.allocator, .{ .point = pt, .iter_index = idx, .keep_all = it.keep_all });
         }
     }
 
     pub fn next(self: *MergeIterator) ?types.Point {
         var result = self.pop() orelse return null;
-        while (self.heap.peek()) |head| {
+        while (!result.keep_all) {
+            const head = self.heap.peek() orelse break;
             if (head.point.ts != result.point.ts) break;
-            if (head.iter_index == result.iter_index and self.iters.items[head.iter_index].keep_all) break;
             result = self.pop() orelse break;
             self.superseded += 1;
         }
@@ -315,7 +321,7 @@ pub const MergeIterator = struct {
         // Advance the owning iterator and push its new head back.
         // If exhausted, the iterator just drops out of the heap.
         if (self.iters.items[top.iter_index].next()) |new_head| {
-            self.heap.push(self.allocator, .{ .point = new_head, .iter_index = top.iter_index }) catch {
+            self.heap.push(self.allocator, .{ .point = new_head, .iter_index = top.iter_index, .keep_all = top.keep_all }) catch {
                 // OOM on push: we already popped the result point,
                 // so returning it is still correct. Subsequent
                 // `next()` calls will skip this iterator (its head
@@ -513,6 +519,25 @@ test "MergeIterator: one point for a repeated timestamp, from the last-added ite
     try std.testing.expectEqual(@as(?types.Point, .{ .ts = 100, .value = 2 }), merger.next());
     try std.testing.expectEqual(@as(u64, 2), merger.superseded);
     try std.testing.expect(merger.next() == null);
+}
+
+test "MergeIterator: a point of an untrusted block neither hides nor is hidden" {
+    const allocator = std.testing.allocator;
+    var first = SliceIterator{ .slice = &.{.{ .ts = 100, .value = 1 }} };
+    var untrusted = SliceIterator{ .slice = &.{ .{ .ts = 100, .value = 2 }, .{ .ts = 100, .value = 4 } } };
+    var last = SliceIterator{ .slice = &.{.{ .ts = 100, .value = 3 }} };
+
+    var merger = MergeIterator.init(allocator);
+    defer merger.deinit();
+    try merger.addIterator(first.iterator());
+    var kept = untrusted.iterator();
+    kept.keep_all = true;
+    try merger.addIterator(kept);
+    try merger.addIterator(last.iterator());
+
+    for ([_]i64{ 2, 4, 3 }) |value| try std.testing.expectEqual(value, merger.next().?.value);
+    try std.testing.expect(merger.next() == null);
+    try std.testing.expectEqual(@as(u64, 1), merger.superseded);
 }
 
 test "MergeIterator: empty and single-stream cases" {

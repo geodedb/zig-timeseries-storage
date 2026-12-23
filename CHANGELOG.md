@@ -53,7 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one block written before this version, copies of a timestamp are stored by
   value, so which was written last cannot be known; the larger is returned, as
   compaction kept it. A block whose timestamps cannot be trusted keeps every
-  point; compaction leaves it as it is.
+  point, neither hiding one of another source nor hidden by it; compaction
+  leaves it as it is. `SegmentIterator`, which reads a segment file as stored,
+  returns every copy a block holds.
 - A merged segment could outrank a flush that had not published yet, and keep an
   old value for good. A segment newer than one set aside, and sharing part of
   its time range, no longer holds the rest back: the rest is compacted as
