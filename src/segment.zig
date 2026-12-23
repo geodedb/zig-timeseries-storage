@@ -2075,3 +2075,26 @@ test "Segment: a series longer than a block can hold is written in several" {
     }
     try std.testing.expectEqual(points.len, seen);
 }
+
+test "Block: each condition of the long-gap repair is needed" {
+    const wrap: i64 = 1 << 32;
+    const cases = [_]struct { ts: []const i64, min: i64, max: i64 }{
+        // Two backward steps.
+        .{ .ts = &.{ 10, 5, 100, 50 }, .min = 10, .max = 50 + wrap },
+        // The header maximum is not 2^32 past the last timestamp.
+        .{ .ts = &.{ 0, 10, 5 }, .min = 0, .max = 10 },
+        // The header minimum is not the first timestamp.
+        .{ .ts = &.{ 10, 20, 15 }, .min = 0, .max = 15 + wrap },
+        // A forward step of 2^32 or more.
+        .{ .ts = &.{ 0, 5_000_000_000, 4_999_999_000 }, .min = 0, .max = 4_999_999_000 + wrap },
+    };
+    for (cases) |case| {
+        var points: [4]types.Point = undefined;
+        for (case.ts, 0..) |ts, i| points[i] = .{ .ts = ts, .value = 0 };
+        var stats: gorilla.BlockStats = undefined;
+        stats.min_ts = case.min;
+        stats.max_ts = case.max;
+        Block.repairLongGap(points[0..case.ts.len], stats);
+        for (case.ts, 0..) |ts, i| try std.testing.expectEqual(ts, points[i].ts);
+    }
+}

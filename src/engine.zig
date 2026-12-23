@@ -5537,3 +5537,66 @@ test "Engine: retention removes no file while the files are held" {
     engine.resumeFiles();
     try std.testing.expectEqual(@as(u32, 0), try removed);
 }
+
+fn zzAppendTwo(engine: *Engine) void {
+    engine.appendPoints(2, &.{.{ .ts = 1, .value = 1 }}) catch {};
+}
+
+fn zzFlush(engine: *Engine) void {
+    engine.flush() catch {};
+}
+
+test "Engine: a memtable is not rotated between an append's WAL record and its insert" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{.{ .ts = 1, .value = 1 }});
+    const mem = engine.active_mem.load(.acquire);
+    const lsn = engine.wal.currentLsn();
+
+    // Hold the append after its WAL record.
+    for (&mem.shards) |*shard| shard.mu.lockUncancelable(io);
+    const append = try std.Thread.spawn(.{}, zzAppendTwo, .{&engine});
+    while (engine.wal.currentLsn() == lsn) try io.sleep(.fromMilliseconds(1), .awake);
+    const flush = try std.Thread.spawn(.{}, zzFlush, .{&engine});
+    try io.sleep(.fromMilliseconds(200), .awake);
+    const rotated = engine.active_mem.load(.acquire) != mem;
+    for (&mem.shards) |*shard| shard.mu.unlock(io);
+    append.join();
+    flush.join();
+    try std.testing.expect(!rotated);
+}
+
+test "Engine: a pause that fails to sync the WAL releases everything" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{.{ .ts = 1, .value = 1 }});
+
+    engine.wal.unsynced = true;
+    engine.wal.inner.poisoned = true;
+    try std.testing.expectError(error.WalPoisoned, engine.pauseFiles());
+    engine.wal.inner.poisoned = false;
+
+    const free = engine.mu.tryLock();
+    if (free) engine.mu.unlock(io);
+    // Release by hand if it did not, so that the failure does not hang.
+    if (!free) engine.resumeFiles();
+    try std.testing.expect(free);
+    try std.testing.expect(!engine.compaction_running);
+    try engine.appendPoints(1, &.{.{ .ts = 2, .value = 2 }});
+}
