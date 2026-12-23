@@ -50,15 +50,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A block of an encrypted segment that failed to decode after decryption
   released its buffer twice, which could stop the process.
 - A delta-of-delta of exactly 64, 256 or 2048 was read back negative, moving
-  that timestamp and every later one in the block. Blocks already written now
-  read correctly without being rewritten.
+  that timestamp and every later one in the block. Blocks still as a flush wrote
+  them now read correctly. **Blocks that 0.2.27 has compacted since keep the
+  wrong timestamps for good**: compaction wrote the misread values back.
 - A delta-of-delta outside 32 bits (with millisecond timestamps, a change of
   step of more than about 24.8 days) was stored truncated. A series now starts
-  a new block at such a point. **Blocks already written this way keep wrong
-  timestamps, from that point to the end of the block.**
+  a new block at such a point. **Blocks already written this way are not
+  repaired: they read with wrong timestamps from that point to the end of the
+  block, and no error says so.** A single long gap is not repaired either. The
+  only source for the right values is a copy from before.
 - Timestamps near the limits of `i64` overflowed in the encoder.
 - A flush of more than 65,536 points of one series failed, which the default
   memtable size allows. The series is now written as several blocks.
+
+### Known limitations
+
+- The authentication tag of an encrypted block does not cover its header. The
+  segment checks above do not notice blocks other than a series' first
+  exchanging series ids, altered timestamp bounds in a header (a range query
+  can then leave the block out), or a cut segment whose point count the
+  manifest does not know. Follow-up: bind the header into the tag in a new
+  segment format.
 
 ### Changed
 
