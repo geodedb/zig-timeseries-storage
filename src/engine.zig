@@ -4707,3 +4707,78 @@ test "Engine: a damaged encrypted segment fails compaction without stopping the 
     try damagedSegment([_]u8{0x42} ** 32, false);
     try damagedSegment([_]u8{0x42} ** 32, true);
 }
+
+fn expectValues(engine: *Engine, id: types.SeriesId, values: []const i64) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var it = try engine.queryPoints(arena.allocator(), id, 10, 10);
+    for (values) |value| try std.testing.expectEqual(value, it.next().?.value);
+    try std.testing.expectEqual(@as(?types.Point, null), it.next());
+}
+
+fn flushAt(engine: *Engine, series: types.SeriesId, value: i64) !void {
+    try engine.appendPoints(series, &.{.{ .ts = 10, .value = value }});
+    try engine.flush();
+}
+
+test "Engine: a segment left out as damaged changes no read and fails once per start" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+
+    {
+        var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+        defer engine.deinit();
+
+        // The oldest segment holds series 1, rewritten later, and series 2,
+        // whose block is then damaged.
+        try engine.appendPoints(2, &.{.{ .ts = 10, .value = 1 }});
+        try flushAt(&engine, 1, 100);
+        const path = try segment.segmentPath(allocator, data_dir, engine.man.segments.items[0].id);
+        defer allocator.free(path);
+        const offset = blk: {
+            var reader = try segment.SegmentReader.init(allocator, path);
+            defer reader.deinit();
+            var blocks = reader.iterator();
+            while (try blocks.next()) |block| {
+                if (block.header.series_id == 2) break :blk block.data_offset;
+            }
+            return error.NoSuchBlock;
+        };
+        {
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+            defer file.close(io);
+            try file.writePositionalAll(io, &.{0xff}, offset);
+        }
+        try flushAt(&engine, 1, 5);
+
+        // Reads return every copy of a timestamp; leaving the damaged segment
+        // out of later merges keeps it so.
+        try expectValues(&engine, 1, &.{ 5, 100 });
+        try std.testing.expect(std.meta.isError(engine.compactAll()));
+        try flushAt(&engine, 3, 1);
+        try engine.compactAll();
+        try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
+        try expectValues(&engine, 1, &.{ 5, 100 });
+    }
+
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    const failures = &engine.counters.segment_integrity_failures;
+    const at_open = failures.load(.acquire);
+    for (0..3) |_| try flushAt(&engine, 3, 1);
+    try waitForCompactions(&engine, 1);
+    try std.testing.expectEqual(at_open + 1, failures.load(.acquire));
+    for (0..5) |i| {
+        try flushAt(&engine, 3, 1);
+        if (i == 0) try waitForCompactions(&engine, 2);
+    }
+    try waitForCompactions(&engine, 3);
+    try std.testing.expectEqual(at_open + 1, failures.load(.acquire));
+    try expectValues(&engine, 1, &.{ 5, 100 });
+}
