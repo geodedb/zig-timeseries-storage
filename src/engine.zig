@@ -846,6 +846,9 @@ pub const Engine = struct {
     /// past it. Guarded by `mu`; `flush_failed` mirrors it for appends.
     flush_error: ?anyerror = null,
     flush_failed: std.atomic.Value(bool) = .init(false),
+    /// Set while `pauseFiles` waits and holds: no new rotation may start, or
+    /// steady ingest would keep it waiting for ever. Guarded by `mu`.
+    files_held: bool = false,
     /// Appends hold this shared from the WAL append to the memtable insert;
     /// rotation holds it exclusive. Lock order: `mu`, then this.
     rotation: std.Io.RwLock = .init,
@@ -1736,8 +1739,10 @@ pub const Engine = struct {
         // Reload after every wait: the memtable seen before may be gone.
         while (true) {
             if (!self.active_mem.load(.acquire).shouldFlush()) return;
-            if (self.flushing_mem == null) break;
-            if (self.flush_error != null) return;
+            if (!self.files_held) {
+                if (self.flushing_mem == null) break;
+                if (self.flush_error != null) return;
+            }
             self.done_cv.waitUncancelable(io, &self.mu);
         }
         try self.rotateLocked(io);
@@ -1772,6 +1777,34 @@ pub const Engine = struct {
             if (self.flush_error) |err| return err;
             self.done_cv.waitUncancelable(io, &self.mu);
         }
+    }
+
+    /// Hold the files of `data_dir` still, for a copy: wait for flushes and
+    /// compaction to finish, then keep appends and every other call waiting
+    /// until `resumeFiles`. The caller must not use the engine in between.
+    pub fn pauseFiles(self: *Engine) !void {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
+        while (self.files_held) self.done_cv.waitUncancelable(io, &self.mu);
+        self.files_held = true;
+        while (self.compaction_running or self.flush_workers_active > 0 or
+            (self.flushing_mem != null and self.flush_error == null))
+        {
+            self.done_cv.waitUncancelable(io, &self.mu);
+        }
+        self.compaction_running = true;
+        self.rotation.lockUncancelable(io);
+        errdefer self.resumeFiles();
+        try self.wal.sync();
+    }
+
+    pub fn resumeFiles(self: *Engine) void {
+        const io = self.io;
+        self.rotation.unlock(io);
+        self.files_held = false;
+        self.compaction_running = false;
+        self.done_cv.broadcast(io);
+        self.mu.unlock(io);
     }
 
     /// Swap in an empty memtable and put the full one in the flushing slot,
@@ -1957,6 +1990,7 @@ pub const Engine = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
+        while (self.files_held) self.done_cv.waitUncancelable(io, &self.mu);
         if (self.active_mem.load(.acquire).point_count.load(.acquire) == 0) {
             return self.drainFlushLocked(io);
         }

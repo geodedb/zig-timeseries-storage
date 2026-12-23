@@ -49,10 +49,11 @@ pub fn checkpoint(engine: *engine_mod.Engine) !void {
     try engine.sync();
 }
 
-/// Quiesce the engine and copy every persistent artefact to
-/// `dest_dir`. `dest_dir` is created if it does not exist; it must
-/// not already contain a `manifest.a` or `manifest.b` (we refuse to
-/// overwrite an existing data directory).
+/// Copy every persistent artefact to `dest_dir` while the engine's files are
+/// held still: appends and queries wait until the copy is done.
+/// `dest_dir` is created if it does not exist; it must not already
+/// contain a `manifest.a` or `manifest.b` (we refuse to overwrite an
+/// existing data directory).
 ///
 /// Files copied (whichever are present on disk):
 ///   * `manifest.a`, `manifest.b`     — engine manifest slots
@@ -82,6 +83,9 @@ pub fn snapshot(gpa: Allocator, engine: *engine_mod.Engine, dest_dir: []const u8
     if (dirHasFile(io, dst, "manifest.a") or dirHasFile(io, dst, "manifest.b")) {
         return error.PathAlreadyExists;
     }
+
+    try engine.pauseFiles();
+    defer engine.resumeFiles();
 
     var iter = src.iterate();
     while (try iter.next(io)) |entry| {
@@ -352,4 +356,54 @@ test "backup: checkpoint persists active memtable to disk" {
 
     // After checkpoint: at least one segment must exist.
     try std.testing.expect(eng.man.segments.items.len >= 1);
+}
+
+fn appendUntil(engine: *engine_mod.Engine, stop: *std.atomic.Value(bool), written: *std.atomic.Value(i64)) void {
+    var ts: i64 = 0;
+    while (!stop.load(.acquire)) : (ts += 1) {
+        engine.appendPoints(1, &.{.{ .ts = ts, .value = ts }}) catch return;
+        written.store(ts + 1, .release);
+        std.testing.io.sleep(.fromMicroseconds(100), .awake) catch return;
+    }
+}
+
+test "snapshot: a copy taken under load opens and holds every point appended before it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const src_dir = try std.fmt.allocPrint(allocator, "{s}/src", .{root});
+    defer allocator.free(src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 2 });
+    defer pool.deinit();
+    var engine = try engine_mod.Engine.init(allocator, .{ .data_dir = src_dir, .max_memtable_points = 64 }, &pool);
+    defer engine.deinit();
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var written: std.atomic.Value(i64) = .init(0);
+    const writer = try std.Thread.spawn(.{}, appendUntil, .{ &engine, &stop, &written });
+    defer {
+        stop.store(true, .release);
+        writer.join();
+    }
+
+    for (0..100) |n| {
+        var buf: [256]u8 = undefined;
+        const dest = try std.fmt.bufPrint(&buf, "{s}/copy{d}", .{ root, n });
+        const before = written.load(.acquire);
+        try snapshot(allocator, &engine, dest);
+        defer std.Io.Dir.cwd().deleteTree(io, dest) catch {};
+
+        var copy = try engine_mod.Engine.init(allocator, .{ .data_dir = dest, .max_memtable_points = 1 << 20 }, &pool);
+        defer copy.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var it = try copy.queryPoints(arena.allocator(), 1, 0, std.math.maxInt(i64));
+        var expected: i64 = 0;
+        while (it.next()) |point| : (expected += 1) try std.testing.expectEqual(expected, point.ts);
+        try std.testing.expect(expected >= before);
+    }
 }
