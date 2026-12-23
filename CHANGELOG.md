@@ -61,9 +61,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A delta-of-delta outside 32 bits (with millisecond timestamps, a change of
   step of more than about 24.8 days) was stored truncated. A series now starts
   a new block at such a point. **Blocks already written this way are not
-  repaired: they read with wrong timestamps from that point to the end of the
-  block, and no error says so.** A single long gap is not repaired either. The
-  only source for the right values is a copy from before.
+  repaired, apart from the case below: they read with wrong timestamps from
+  that point to the end of the block, and no error says so.** The only source
+  for the right values is a copy from before.
+- One such case is repaired when read, and written correctly by compaction: a
+  block with exactly one step backwards whose header maximum is 2^32 past its
+  last timestamp, which is what a single gap of 2^31 to 2^32 - 1 (with
+  milliseconds, 24.8 to 49.7 days) leaves. Other blocks whose timestamps are
+  out of order or disagree with their header are read as before, logged once
+  as "timestamps cannot be trusted" with series and segment, and counted in
+  `untrusted_blocks`. They are found when a query or a compaction reads them.
 - Timestamps near the limits of `i64` overflowed in the encoder.
 - A flush of more than 65,536 points of one series failed, which the default
   memtable size allows. The series is now written as several blocks.

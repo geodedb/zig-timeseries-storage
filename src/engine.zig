@@ -713,6 +713,8 @@ pub const StatsSnapshot = struct {
     wal_compactions_refused: u64 = 0,
     /// Segments compaction has set aside, damaged or unreadable.
     segments_set_aside: u64 = 0,
+    /// Blocks read whose timestamps cannot be trusted, each counted once.
+    untrusted_blocks: u64 = 0,
 };
 
 /// Internal, lock-free counter storage for `Engine`. Each field
@@ -745,6 +747,7 @@ pub const EngineCounters = struct {
     segment_integrity_failures: std.atomic.Value(u64) = .init(0),
     wal_compactions_refused: std.atomic.Value(u64) = .init(0),
     segments_set_aside: std.atomic.Value(u64) = .init(0),
+    untrusted_blocks: std.atomic.Value(u64) = .init(0),
 
     /// Snapshot every field into a plain-`u64` `StatsSnapshot`.
     /// Each load is `.acquire`; the resulting snapshot is internally
@@ -767,6 +770,7 @@ pub const EngineCounters = struct {
             .segment_integrity_failures = self.segment_integrity_failures.load(.acquire),
             .wal_compactions_refused = self.wal_compactions_refused.load(.acquire),
             .segments_set_aside = self.segments_set_aside.load(.acquire),
+            .untrusted_blocks = self.untrusted_blocks.load(.acquire),
         };
     }
 };
@@ -906,6 +910,8 @@ pub const Engine = struct {
     damaged_segments: std.ArrayList(u64) = .empty,
     /// Segments the last merges could not read. Guarded by `mu`.
     unreadable_segments: std.ArrayList(Unreadable) = .empty,
+    /// Blocks already reported as untrustworthy. Guarded by `mu`.
+    reported_blocks: std.AutoHashMapUnmanaged(BlockRef, void) = .empty,
     /// (Vestigial) — superseded by per-call allocation under
     /// P-LOCK-005. The previous P-MEM-003 design reused a single
     /// engine-owned scratch buffer to avoid the per-call allocation,
@@ -1460,6 +1466,7 @@ pub const Engine = struct {
         wal_dir.close(io);
         self.damaged_segments.deinit(self.allocator);
         self.unreadable_segments.deinit(self.allocator);
+        self.reported_blocks.deinit(self.allocator);
         self.man.deinit();
         // P-LOCK-005: heap-allocated active memtable. Tear down the
         // value AND free the allocation. The flushing slot should
@@ -2461,6 +2468,19 @@ pub const Engine = struct {
         return false;
     }
 
+    const BlockRef = struct { segment_id: u64, offset: u64 };
+
+    /// Count and log, once per block, timestamps that cannot be trusted.
+    fn noteUntrusted(self: *Engine, segment_id: u64, offset: u64, series_id: types.SeriesId) !void {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const entry = try self.reported_blocks.getOrPut(self.allocator, .{ .segment_id = segment_id, .offset = offset });
+        if (entry.found_existing) return;
+        _ = self.counters.untrusted_blocks.fetchAdd(1, .release);
+        log.warn("timestamps cannot be trusted in series {x} of segment {d}, block at byte {d}: they do not agree with the block header, as after long gaps stored by an older version", .{ series_id, segment_id, offset });
+    }
+
     const Unreadable = struct { id: u64, failures: u32 = 0, wait: u32 = 0 };
 
     /// Count a merge that could not read segment `id`, and set it aside once
@@ -2601,6 +2621,7 @@ pub const Engine = struct {
             if (compactor.damaged) |damage| {
                 const id = input_segs[damage.input].id;
                 if (damage.mismatch) {
+                    try self.noteUntrusted(id, damage.offset, damage.series_id.?);
                     std.log.scoped(.timeseries).warn("compaction cannot rewrite segment {d}: a block of series {x} does not read back as its header records, as after a long gap stored by an older version; it is kept and left out of later compactions", .{ id, damage.series_id.? });
                 } else if (damage.series_id) |sid| {
                     std.log.scoped(.timeseries).warn("compaction failed: segment {d} is damaged in series {x}: {s}; its files are kept and it is left out of later compactions", .{ id, sid, @errorName(err) });
@@ -2988,6 +3009,9 @@ pub const Engine = struct {
             if (block.header.stats.min_ts > end_ts) continue;
 
             const pts = try block.decodePoints(arena);
+            if (!segment.Block.timesAgree(pts, block.header.stats)) {
+                try self.noteUntrusted(seg.id, block.header_offset, series_id);
+            }
             var filtered_pts = std.ArrayListUnmanaged(types.Point).empty;
             for (pts) |pt| {
                 if (pt.ts >= start_ts and pt.ts <= end_ts) {
@@ -5243,4 +5267,102 @@ test "Engine: a segment cut inside a block counts as an integrity failure" {
     for (0..3) |_| try flushAt(&engine, 2, 2);
     try waitForCompactions(&engine, 1);
     try std.testing.expectEqual(@as(u64, 1), engine.stats().segment_integrity_failures);
+}
+
+/// Series 1 to 6 across gaps of more than 32 bits of delta-of-delta, one
+/// block each, as written by 0.2.27.
+const long_gap_segment = "5453534547303032010000000000000000000000000000000000000000000000a06ffecd0000000006000000000000000000000005000000000000000f0000000000000000000000000000000000000000000000050000000000000045000000e2a4851b00000000000000000000000000000000e3e8800000000000000050000000000000001fe6ff2e0c40000000000000003e640347d10000000000000003a000000000000000100200000000000000000000000000000000000000000000000000008000000000020000000000000000000000010000000000000001000000000000000000000000000000000000000000000001000000000000001d00000032e61eea00000000000000000000000000000000f8000000080000000000000004030000000000000000000000000000000000000000000000cf07000001000000040000000000000000000000030000000000000006000000000000000000000000000000000000000000000003000000000000003400000012f1bb2800000000000000000000000000000000e3e880000000000000007ffffff05e0000000000000003f000003e980000000000000004040000000000000000000000000000000000000000000000d007000001000000040000000000000000000000030000000000000006000000000000000000000000000000000000000000000003000000000000003400000064191c6d00000000000000000000000000000000e3e880000000000000007ffffff0620000000000000003f000003e880000000000000004050000000000000000000000000000000000000000000000d0c7fc9b0100000005000000000000000000000004000000000000000a0000000000000000000000000000000000000000000000040000000000000041000000c879f65300000000000000000000000000000000e3e880000000000000007f37f970620000000000000003f3201a3e880000000000000007f37f9706200000000000000070060000000000000000000000000000000000000000000000d00700800000000004000000000000000000000003000000000000000600000000000000000000000000000000000000000000000300000000000000320000002370389800000000000000000000000000000000f8000000080000000000000007e00000fa2000000000000000340000000000000002060000000100000000000000000000000000000008000000000000000100000002000000000000000000000000000000a900000000000000010000000300000000000000000000000000000022010000000000000100000004000000000000000000000000000000b201000000000000010000000500000000000000000000000000000042020000000000000100000006000000000000000000000000000000df0200000000000001000000d7643d2c6d030000000000000a09094745534554";
+
+const day: i64 = 86_400_000;
+
+fn expectTimes(engine: *Engine, id: types.SeriesId, times: []const i64) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var it = try engine.queryPoints(arena.allocator(), id, std.math.minInt(i64), std.math.maxInt(i64));
+    for (times) |ts| try std.testing.expectEqual(ts, it.next().?.ts);
+    try std.testing.expectEqual(@as(?types.Point, null), it.next());
+}
+
+test "Engine: a single long gap written by 0.2.27 is repaired, others are reported once" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var bytes: [long_gap_segment.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, long_gap_segment);
+    {
+        const path = try segment.segmentPath(allocator, data_dir, 1);
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = &bytes });
+        var man = try manifest.Manifest.init(allocator, data_dir);
+        defer man.deinit();
+        man.next_segment_id = 2;
+        try man.addSegment(.{ .id = 1, .min_ts = 0, .max_ts = 2000 + 80 * day, .level = 0, .point_count = 25 });
+        try man.save();
+    }
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+
+    // Exactly one backward step and the header's maximum 2^32 past the last
+    // timestamp: 40 days, 2^31 and 2^32 - 1.
+    const forty = [_]i64{ 0, 1000, 2000, 2000 + 40 * day, 3000 + 40 * day, 4000 + 40 * day };
+    for (0..2) |_| {
+        try expectTimes(&engine, 1, &forty);
+        try expectTimes(&engine, 2, &.{ 0, 1 << 31 });
+        try expectTimes(&engine, 3, &.{ 0, 1000, 999 + (1 << 32), 1999 + (1 << 32) });
+    }
+    try std.testing.expectEqual(@as(u64, 0), engine.stats().untrusted_blocks);
+
+    // A gap of exactly 2^32 leaves no backward step, two gaps and a gap with
+    // points that fold back cannot be placed: values unchanged, counted once.
+    for (0..2) |_| {
+        try expectTimes(&engine, 4, &.{ 0, 1000, 1000, 2000 });
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        _ = try engine.queryPoints(arena.allocator(), 5, std.math.minInt(i64), std.math.maxInt(i64));
+        _ = try engine.queryPoints(arena.allocator(), 6, std.math.minInt(i64), std.math.maxInt(i64));
+    }
+    try std.testing.expectEqual(@as(u64, 3), engine.stats().untrusted_blocks);
+}
+
+test "Segment: no block written by this version is taken for a long gap" {
+    const allocator = std.testing.allocator;
+    const sets = [_][]const i64{
+        &.{ 0, 1 << 31 },
+        &.{ 0, 1000, 999 + (1 << 32), 1999 + (1 << 32) },
+        &.{ 0, 1000, 1000 + (1 << 32), 2000 + (1 << 32) },
+        &.{ 0, 1000, 1000 + 40 * day, 2000 + 40 * day, 2000 + 80 * day },
+        // Written unsorted, which only a direct user of the writer can do.
+        &.{ 1 << 32, 0 },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/new.tsseg", .{&tmp.sub_path});
+    {
+        var writer = try segment.SegmentWriter.init(allocator, path);
+        defer writer.deinit();
+        for (sets, 1..) |times, id| {
+            var points: [8]types.Point = undefined;
+            for (times, 0..) |ts, i| points[i] = .{ .ts = ts, .value = 0 };
+            try writer.writeBlock(id, points[0..times.len]);
+        }
+        try writer.sync();
+    }
+    var reader = try segment.SegmentReader.init(allocator, path);
+    defer reader.deinit();
+    var blocks = reader.iterator();
+    var seen: [sets.len]usize = @splat(0);
+    while (try blocks.next()) |block| {
+        const points = try block.decodePoints(allocator);
+        defer allocator.free(points);
+        const id: usize = @intCast(block.header.series_id - 1);
+        for (points, seen[id]..) |p, i| try std.testing.expectEqual(sets[id][i], p.ts);
+        seen[id] += points.len;
+    }
+    for (sets, seen) |times, n| try std.testing.expectEqual(times.len, n);
 }

@@ -1059,10 +1059,42 @@ pub const Block = struct {
         // any payload read or decoder allocation.
         if (self.header.stats.count > limits.MAX_POINTS_PER_BLOCK_ABSOLUTE) return error.BlockCorrupted;
 
-        if (self.reader.encrypted) {
-            return self.decodeEncryptedPoints(allocator);
+        const points = if (self.reader.encrypted)
+            try self.decodeEncryptedPoints(allocator)
+        else
+            try self.decodePlaintextPoints(allocator);
+        repairLongGap(points, self.header.stats);
+        return points;
+    }
+
+    /// 0.2.27 kept 32 bits of a delta-of-delta, so a gap of 2^31 to 2^32 - 1
+    /// read as a step backwards with every later timestamp 2^32 short. Undone
+    /// only where that is the one reading: a single backward step, and the
+    /// header's maximum 2^32 past the last timestamp. A block of this version
+    /// decodes to its header and never matches.
+    fn repairLongGap(points: []types.Point, stats: gorilla.BlockStats) void {
+        const wrap = 1 << 32;
+        if (points.len < 2 or stats.max_ts -| points[points.len - 1].ts != wrap) return;
+        var gap: ?usize = null;
+        for (1..points.len) |i| {
+            if (points[i].ts >= points[i - 1].ts) continue;
+            if (gap != null) return;
+            gap = i;
         }
-        return self.decodePlaintextPoints(allocator);
+        const from = gap orelse return;
+        if (points[0].ts != stats.min_ts or points[from].ts +| wrap < points[from - 1].ts) return;
+        for (points[from..]) |*p| p.ts += wrap;
+    }
+
+    /// Whether decoded timestamps are in order and span what the header
+    /// records. If not, and `repairLongGap` could not tell why, they are not
+    /// to be trusted.
+    pub fn timesAgree(points: []const types.Point, stats: gorilla.BlockStats) bool {
+        if (points.len == 0) return true;
+        for (1..points.len) |i| {
+            if (points[i].ts < points[i - 1].ts) return false;
+        }
+        return points[0].ts == stats.min_ts and points[points.len - 1].ts == stats.max_ts;
     }
 
     fn decodePlaintextPoints(self: Block, allocator: Allocator) ![]types.Point {
