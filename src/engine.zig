@@ -844,6 +844,8 @@ pub const Engine = struct {
     /// Why the flush of `flushing_mem` failed, until it is retried. The
     /// memtable stays in the slot, so it is readable and nothing checkpoints
     /// past it. Guarded by `mu`; `flush_failed` mirrors it for appends.
+    /// A flush has taken its segment id and not published it yet.
+    flush_id_pending: bool = false,
     flush_error: ?anyerror = null,
     flush_failed: std.atomic.Value(bool) = .init(false),
     /// Set while `pauseFiles` waits and holds: no new rotation may start, or
@@ -1772,6 +1774,7 @@ pub const Engine = struct {
 
     fn flushFailedLocked(self: *Engine, io: std.Io, err: anyerror) void {
         self.flush_error = err;
+        self.flush_id_pending = false;
         self.flush_failed.store(true, .release);
         self.recordBackgroundErrorLocked(.flush, err);
         self.done_cv.broadcast(io);
@@ -2107,6 +2110,7 @@ pub const Engine = struct {
 
         self.mu.lockUncancelable(io);
         const seg_id = self.man.getNextSegmentId();
+        self.flush_id_pending = true;
         self.mu.unlock(io);
 
         const seg_name = try segment.segmentPath(self.allocator, self.config.data_dir, seg_id);
@@ -2201,6 +2205,7 @@ pub const Engine = struct {
             mem.deinit();
             self.allocator.destroy(mem);
             self.flushing_mem = null;
+            self.flush_id_pending = false;
             self.flushes_completed += 1;
             _ = self.counters.flush_count.fetchAdd(1, .release);
             _ = self.counters.flush_total_ns.fetchAdd(nowMonotonicNs() - t_start, .release);
@@ -2635,9 +2640,43 @@ pub const Engine = struct {
             }
         }
 
-        const level = try self.keepNewestOnTopLocked(policy, out);
+        var level = try self.keepNewestOnTopLocked(policy, out, std.math.maxInt(u8));
+        if (!holdsLevel(out.items, policy.source_level)) {
+            // All of the source level overlaps a newer-than-set-aside range.
+            // The flushes among it are merged once, at level 0.
+            out.clearRetainingCapacity();
+            if (policy.source_level != 0) return 0;
+            for (self.man.segments.items) |seg| {
+                if (seg.level == 0 and self.mergesAtLevel0(seg)) try out.append(self.allocator, seg);
+            }
+            level = try self.keepNewestOnTopLocked(policy, out, 0);
+            if (out.items.len < 2) {
+                out.clearRetainingCapacity();
+                return 0;
+            }
+            // An L0 output ranks by its id, so a flush that holds a lower one
+            // has to publish first.
+            if (self.flush_id_pending) {
+                while (self.flush_id_pending) self.done_cv.waitUncancelable(self.io, &self.mu);
+                out.clearRetainingCapacity();
+                return self.collectOverlappingInputsLocked(policy, out);
+            }
+        }
         std.mem.sort(manifest.SegmentMeta, out.items, {}, olderThan);
         return level;
+    }
+
+    fn holdsLevel(segments: []const manifest.SegmentMeta, level: u8) bool {
+        for (segments) |seg| {
+            if (seg.level == level) return true;
+        }
+        return false;
+    }
+
+    /// Whether a level 0 segment may go into a level 0 output: a merged one,
+    /// larger than a flush, is not rewritten again.
+    fn mergesAtLevel0(self: *const Engine, seg: manifest.SegmentMeta) bool {
+        return !self.isDamagedLocked(seg.id) and seg.point_count <= self.config.max_memtable_points;
     }
 
     /// Whether the writes of `a` are older than those of `b` where the two
@@ -2646,30 +2685,24 @@ pub const Engine = struct {
         return if (a.level == b.level) a.id < b.id else a.level > b.level;
     }
 
-    /// The output of a compaction takes a new id at the returned level. Add to
-    /// `out`, or drop from it, until no segment left outside changes its age
-    /// relative to an input it overlaps. A segment set aside cannot be added:
-    /// the output stays at a level below it, or what would pass it is left
-    /// out. Caller holds `mu`.
+    /// The output of a compaction takes a new id at the returned level, at most
+    /// `cap`. Add to `out`, or drop from it, until no segment left outside
+    /// changes its age relative to an input it overlaps. A segment set aside
+    /// cannot be added: what would pass it is left out. Caller holds `mu`.
     fn keepNewestOnTopLocked(
         self: *Engine,
         policy: InputSelection,
         out: *std.ArrayList(manifest.SegmentMeta),
+        cap: u8,
     ) !u8 {
         var dropped: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer dropped.deinit(self.allocator);
-        var cap: u8 = std.math.maxInt(u8);
         var level: u8 = 0;
         changed: while (true) {
             level = targetLevelForInputs(out.items, policy.source_level);
             for (out.items) |seg| level = @max(level, seg.level);
             level = @min(level, cap);
             for (out.items, 0..) |input, i| {
-                if (input.level > cap) {
-                    try dropped.put(self.allocator, input.id, {});
-                    _ = out.orderedRemove(i);
-                    continue :changed;
-                }
                 others: for (self.man.segments.items) |seg| {
                     if (seg.max_ts < input.min_ts or seg.min_ts > input.max_ts) continue;
                     for (out.items) |o| {
@@ -2677,12 +2710,13 @@ pub const Engine = struct {
                     }
                     // The output is newer than `seg` when its level is not
                     // above it: its id is the highest.
-                    const input_newer = olderThan({}, seg, input);
-                    if (input_newer == (level <= seg.level)) continue;
-                    if (!self.isDamagedLocked(seg.id) and !dropped.contains(seg.id) and seg.level <= cap) {
+                    if (olderThan({}, seg, input) == (level <= seg.level)) continue;
+                    const addable = if (cap == 0)
+                        seg.level == 0 and self.mergesAtLevel0(seg)
+                    else
+                        !self.isDamagedLocked(seg.id);
+                    if (addable and !dropped.contains(seg.id)) {
                         try out.append(self.allocator, seg);
-                    } else if (input_newer and seg.level < cap) {
-                        cap = seg.level;
                     } else {
                         try dropped.put(self.allocator, input.id, {});
                         _ = out.orderedRemove(i);
@@ -2692,11 +2726,6 @@ pub const Engine = struct {
             }
             break;
         }
-        if (!policy.require_source) return level;
-        for (out.items) |seg| {
-            if (seg.level == policy.source_level) return level;
-        }
-        out.clearRetainingCapacity();
         return level;
     }
 
@@ -5838,4 +5867,110 @@ test "Engine: a merged segment does not outrank a newer one of its level" {
     try expectPoints(&engine, 1, &expected);
     try engine.compactAll();
     try expectPoints(&engine, 1, &expected);
+}
+
+test "Engine: a compaction kept off a set-aside segment does not outrank a flush in flight" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 2 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    for ([_]i64{ 5, 1, 2 }) |value| {
+        try engine.appendPoints(1, &.{.{ .ts = 10, .value = value }});
+        try engine.flush();
+    }
+    try engine.damaged_segments.append(allocator, engine.man.segments.items[0].id);
+    try engine.appendPoints(1, &.{.{ .ts = 10, .value = 3 }});
+
+    // The flush takes its segment id and waits to publish.
+    const next = engine.man.next_segment_id;
+    engine.man.publish_mu.lockUncancelable(io);
+    const Run = struct {
+        fn flush(e: *Engine) void {
+            e.flush() catch {};
+        }
+        fn compact(e: *Engine) void {
+            e.compactAll() catch {};
+        }
+    };
+    const flusher = try std.Thread.spawn(.{}, Run.flush, .{&engine});
+    while (true) {
+        engine.mu.lockUncancelable(io);
+        const taken = engine.man.next_segment_id != next;
+        engine.mu.unlock(io);
+        if (taken) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const compactor = try std.Thread.spawn(.{}, Run.compact, .{&engine});
+    try io.sleep(.fromMilliseconds(200), .awake);
+    engine.man.publish_mu.unlock(io);
+    flusher.join();
+    compactor.join();
+    try expectPoints(&engine, 1, &.{.{ .ts = 10, .value = 3 }});
+}
+
+test "Engine: only what overlaps a set-aside segment is kept from compaction" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{.{ .ts = 10, .value = 5 }});
+    try engine.flush();
+    const aside = engine.man.segments.items[0].id;
+    try engine.damaged_segments.append(allocator, aside);
+    for ([_]types.Point{ .{ .ts = 10, .value = 3 }, .{ .ts = 100, .value = 1 }, .{ .ts = 200, .value = 2 } }) |point| {
+        try engine.appendPoints(1, &.{point});
+        try engine.flush();
+    }
+    try engine.compactAll();
+    var level0: usize = 0;
+    var above: usize = 0;
+    for (engine.man.segments.items) |seg| {
+        if (seg.level == 0) level0 += 1 else {
+            above += 1;
+            try std.testing.expectEqual(@as(i64, 100), seg.min_ts);
+        }
+    }
+    // The set-aside segment and the one that overlaps it stay; the rest merge.
+    try std.testing.expectEqual(@as(usize, 2), level0);
+    try std.testing.expectEqual(@as(usize, 1), above);
+    try expectPoints(&engine, 1, &.{ .{ .ts = 10, .value = 3 }, .{ .ts = 100, .value = 1 }, .{ .ts = 200, .value = 2 } });
+}
+
+test "Engine: what overlaps a set-aside segment is merged once" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir, .max_memtable_points = 3 }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{ .{ .ts = 0, .value = 0 }, .{ .ts = 1000, .value = 0 } });
+    try engine.flush();
+    const aside = engine.man.segments.items[0].id;
+    try engine.damaged_segments.append(allocator, aside);
+    var merged: u64 = 0;
+    for (0..2) |round| {
+        for (0..2) |i| {
+            const ts: i64 = @intCast(100 * round + 10 * i);
+            try engine.appendPoints(1, &.{ .{ .ts = ts + 1, .value = 1 }, .{ .ts = ts + 2, .value = 1 } });
+            try engine.flush();
+        }
+        try engine.compactAll();
+        try std.testing.expectEqual(round + 2, engine.man.segments.items.len);
+        if (round == 0) merged = engine.man.segments.items[1].id;
+    }
+    try std.testing.expectEqual(merged, engine.man.segments.items[1].id);
 }
