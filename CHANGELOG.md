@@ -42,8 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against its footer and the manifest's point count when it is opened and
   before it is compacted; a difference fails the query or the compaction with
   `error.CorruptData` and the file is kept.
-- `backup.snapshot` copied the files while appends, flushes and compaction
-  went on, so a copy could miss points or fail to open. It now holds them
+- `backup.snapshot` copied the files while appends, flushes, compaction and
+  retention went on, so a copy could miss points or fail to open. It now holds them
   still while it copies; appends and queries wait that long.
 - A flush that failed (no space, an fsync error, no memory) discarded its
   memtable, and the next flush took the checkpoint past it: the points were

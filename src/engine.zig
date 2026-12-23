@@ -849,6 +849,9 @@ pub const Engine = struct {
     /// Set while `pauseFiles` waits and holds: no new rotation may start, or
     /// steady ingest would keep it waiting for ever. Guarded by `mu`.
     files_held: bool = false,
+    /// Held while segment files are removed by retention or copied. Lock
+    /// order: this, then `mu`.
+    retire: std.Io.Mutex = .init,
     /// Appends hold this shared from the WAL append to the memtable insert;
     /// rotation holds it exclusive. Lock order: `mu`, then this.
     rotation: std.Io.RwLock = .init,
@@ -1784,6 +1787,7 @@ pub const Engine = struct {
     /// until `resumeFiles`. The caller must not use the engine in between.
     pub fn pauseFiles(self: *Engine) !void {
         const io = self.io;
+        self.retire.lockUncancelable(io);
         self.mu.lockUncancelable(io);
         while (self.files_held) self.done_cv.waitUncancelable(io, &self.mu);
         self.files_held = true;
@@ -1805,6 +1809,7 @@ pub const Engine = struct {
         self.compaction_running = false;
         self.done_cv.broadcast(io);
         self.mu.unlock(io);
+        self.retire.unlock(io);
     }
 
     /// Swap in an empty memtable and put the full one in the flushing slot,
@@ -2799,6 +2804,10 @@ pub const Engine = struct {
             break :blk @divTrunc(ts_ns, std.time.ns_per_ms);
         };
         const cutoff = now - max_age;
+
+        // While the files are being copied, a later call removes them.
+        if (!self.retire.tryLock()) return 0;
+        defer self.retire.unlock(io);
 
         var doomed_ids = std.ArrayList(u64).empty;
         defer doomed_ids.deinit(self.allocator);
@@ -5435,4 +5444,59 @@ test "Engine: several long gaps in one block are never repaired" {
         try std.testing.expectEqual(ts, it.next().?.ts);
     }
     try std.testing.expectEqual(@as(u64, 1), engine.stats().untrusted_blocks);
+}
+
+fn zzPrune(engine: *Engine) void {
+    _ = engine.pruneExpired() catch {};
+}
+
+fn pauseThenFlag(engine: *Engine, paused: *std.atomic.Value(bool), go: *std.atomic.Value(bool)) void {
+    engine.pauseFiles() catch return;
+    paused.store(true, .release);
+    while (!go.load(.acquire)) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    engine.resumeFiles();
+}
+
+test "Engine: retention removes no file while the files are held" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir, .retention_max_age_ms = 1, .retention_now_override = 1000 }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{.{ .ts = 10, .value = 1 }});
+    try engine.flush();
+
+    // Stall the prune between its manifest publish and its unlink.
+    engine.query_files.lockSharedUncancelable(io);
+    const prune = try std.Thread.spawn(.{}, zzPrune, .{&engine});
+    while (true) {
+        engine.mu.lockUncancelable(io);
+        const left = engine.man.segments.items.len;
+        engine.mu.unlock(io);
+        if (left == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var paused: std.atomic.Value(bool) = .init(false);
+    var go: std.atomic.Value(bool) = .init(false);
+    const pause = try std.Thread.spawn(.{}, pauseThenFlag, .{ &engine, &paused, &go });
+    try io.sleep(.fromMilliseconds(200), .awake);
+    const paused_early = paused.load(.acquire);
+    engine.query_files.unlockShared(io);
+    prune.join();
+    go.store(true, .release);
+    pause.join();
+    try std.testing.expect(!paused_early);
+
+    // And a prune that starts while they are held leaves them alone.
+    try engine.appendPoints(1, &.{.{ .ts = 20, .value = 1 }});
+    try engine.flush();
+    try engine.pauseFiles();
+    const removed = engine.pruneExpired();
+    engine.resumeFiles();
+    try std.testing.expectEqual(@as(u32, 0), try removed);
 }
