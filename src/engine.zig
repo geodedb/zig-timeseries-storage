@@ -1809,6 +1809,8 @@ pub const Engine = struct {
             error.BlockCorrupted,
             error.DecryptionFailed,
             error.CorruptData,
+            error.EndOfStream,
+            error.BlockTooLarge,
             error.InvalidMagic,
             error.InvalidFile,
             => {
@@ -4699,4 +4701,9 @@ test "Engine: encrypted series written by 0.2.27 are read, compacted and reopene
     var engine = try Engine.init(allocator, config, &pool);
     defer engine.deinit();
     for (1..5) |id| try expectSeries(&engine, id);
+}
+
+test "Engine: a damaged encrypted segment fails compaction without stopping the process" {
+    try damagedSegment([_]u8{0x42} ** 32, false);
+    try damagedSegment([_]u8{0x42} ** 32, true);
 }

@@ -14,8 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they were, and removes its partial output. The damaged segment is logged and
   left out of later compactions until the engine is opened again, so the other
   segments go on compacting and ingest is not affected.
-- `error.DecryptionFailed` and `error.CorruptData` count as segment integrity
-  failures.
+  Every failure to read an input counts as damage, except a shortage of memory,
+  space or descriptors, an I/O or permission error, a busy device and
+  cancellation.
+- `error.DecryptionFailed`, `error.CorruptData`, `error.EndOfStream` and
+  `error.BlockTooLarge` count as segment integrity failures. A block that ends
+  before its last point is damage like any other.
 - In an encrypted segment holding several series, only the first one in the
   file could be read through the footer index; the others answered
   `error.DecryptionFailed`. No data was lost: such files, including those

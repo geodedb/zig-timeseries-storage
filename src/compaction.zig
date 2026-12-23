@@ -139,20 +139,28 @@ pub const Compactor = struct {
         series_id: ?types.SeriesId,
     };
 
-    /// Whether `err` says that stored bytes are wrong, so that trying the
-    /// same input again cannot succeed.
+    /// Whether `err`, met while reading an input, means that the same input
+    /// will fail again. Only failures of the machine are named; anything else
+    /// is damage, so that an unforeseen error is not retried without end with
+    /// every other segment held up behind it. Being wrong that way round only
+    /// leaves one segment unmerged until the engine is opened again.
     pub fn isDamage(err: anyerror) bool {
         return switch (err) {
-            error.BlockCorrupted,
-            error.DecryptionFailed,
-            error.CorruptData,
-            error.BlockTooLarge,
-            error.BlockPointLimitExceeded,
-            error.UnexpectedEOF,
-            error.InvalidMagic,
-            error.InvalidFile,
-            => true,
-            else => false,
+            error.OutOfMemory,
+            error.SystemResources,
+            error.NoSpaceLeft,
+            error.DiskQuota,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            error.InputOutput,
+            error.AccessDenied,
+            error.PermissionDenied,
+            error.DeviceBusy,
+            error.FileBusy,
+            error.WouldBlock,
+            error.Canceled,
+            => false,
+            else => true,
         };
     }
 
@@ -573,4 +581,13 @@ test "Compactor: a damaged block fails the merge and names the series and input"
     try std.testing.expectError(error.BlockCorrupted, compactor.compactSegments(&.{in}, out));
     try std.testing.expectEqual(@as(?types.SeriesId, 10), compactor.damaged.?.series_id);
     try std.testing.expectEqual(@as(usize, 0), compactor.damaged.?.input);
+}
+
+test "Compactor: only failures of the machine are not damage" {
+    for ([_]anyerror{ error.OutOfMemory, error.NoSpaceLeft, error.ProcessFdQuotaExceeded, error.InputOutput, error.Canceled }) |err| {
+        try std.testing.expect(!Compactor.isDamage(err));
+    }
+    for ([_]anyerror{ error.BlockCorrupted, error.DecryptionFailed, error.EndOfStream, error.NotYetThoughtOf }) |err| {
+        try std.testing.expect(Compactor.isDamage(err));
+    }
 }
