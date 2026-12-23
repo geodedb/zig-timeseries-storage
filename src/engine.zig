@@ -2600,7 +2600,9 @@ pub const Engine = struct {
             std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
             if (compactor.damaged) |damage| {
                 const id = input_segs[damage.input].id;
-                if (damage.series_id) |sid| {
+                if (damage.mismatch) {
+                    std.log.scoped(.timeseries).warn("compaction cannot rewrite segment {d}: a block of series {x} does not read back as its header records, as after a long gap stored by an older version; it is kept and left out of later compactions", .{ id, damage.series_id.? });
+                } else if (damage.series_id) |sid| {
                     std.log.scoped(.timeseries).warn("compaction failed: segment {d} is damaged in series {x}: {s}; its files are kept and it is left out of later compactions", .{ id, sid, @errorName(err) });
                 } else {
                     std.log.scoped(.timeseries).warn("compaction failed: segment {d} is damaged: {s}; its files are kept and it is left out of later compactions", .{ id, @errorName(err) });

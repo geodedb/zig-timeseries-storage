@@ -39,6 +39,8 @@ const BlockStreamIterator = struct {
     /// cannot carry it, so the merge looks here when it is done.
     failed: ?anyerror = null,
     failed_input: usize = 0,
+    /// The failure is a block that does not read back as its header records.
+    mismatch: bool = false,
 
     fn next(self: *BlockStreamIterator) ?types.Point {
         while (true) {
@@ -65,6 +67,7 @@ const BlockStreamIterator = struct {
                 return null;
             };
             if (!matchesHeader(self.current_points, blk.block.header.stats)) {
+                self.mismatch = true;
                 self.failed = error.BlockCorrupted;
                 self.failed_input = blk.file_index;
                 return null;
@@ -159,6 +162,9 @@ pub const Compactor = struct {
         input: usize,
         /// Null when the fault is outside any one series.
         series_id: ?types.SeriesId,
+        /// The block decodes, but not to what its header records, as an
+        /// older version left a block with a long gap.
+        mismatch: bool = false,
     };
 
     /// Whether `err`, met while reading an input, means that the same input
@@ -397,6 +403,7 @@ pub const Compactor = struct {
         for (stream_iters.items) |si| {
             const err = si.failed orelse continue;
             self.blame(si.failed_input, series_id, err);
+            if (self.damaged) |*d| d.mismatch = si.mismatch;
             return err;
         }
 
