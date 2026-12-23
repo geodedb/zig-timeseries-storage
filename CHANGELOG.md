@@ -42,6 +42,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against its footer and the manifest's point count when it is opened and
   before it is compacted; a difference fails the query or the compaction with
   `error.CorruptData` and the file is kept.
+- Of two writes of one timestamp in a series, reads returned both until a
+  compaction, which then kept the larger value. The newest write now wins in
+  queries, flushes and compaction, also after a restart. `MergeIterator` returns
+  one point per timestamp, from the last-added iterator, and compaction no
+  longer lets an older segment's copy pass a newer one by taking a new id.
+  Data already stored: between segments the order is known from level and id,
+  except where an earlier compaction has merged them out of that order. Within
+  one block written before this version, copies of a timestamp are stored by
+  value, so which was written last cannot be known; the larger is returned, as
+  compaction kept it. A block whose timestamps cannot be trusted keeps every
+  point; compaction leaves it as it is.
 - `backup.snapshot` copied the files while appends, flushes, compaction and
   retention went on, so a copy could miss points or fail to open. Compaction
   and retention now wait for the copy; appends and queries wait only while the

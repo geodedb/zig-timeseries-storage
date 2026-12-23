@@ -136,8 +136,8 @@ pub const CompactionEncryption = struct {
 /// `compactSegments` takes a list of input segment paths and an output
 /// segment path. For each `SeriesId` present in any input segment, it
 /// streams the per-series blocks through a `MergeIterator`, dedupes
-/// same-timestamp entries (later iterator wins; see `MergeIterator`'s
-/// doc-comment for the precise tie-breaker), accumulates into a
+/// same-timestamp entries (the newest write; see `MergeIterator`'s
+/// ordering contract), accumulates into a
 /// block-sized buffer, and emits an output block when the buffer
 /// fills (or the input is exhausted for that series).
 ///
@@ -264,8 +264,7 @@ pub const Compactor = struct {
         }
 
         // Map SeriesId -> list of BlockInfo. Each entry retains its
-        // input segment index for the stable tie-break documented on
-        // MergeIterator (earliest-added wins).
+        // input segment index: the inputs come oldest writes first.
         var series_blocks = std.AutoHashMap(types.SeriesId, std.ArrayList(BlockInfo)).init(self.allocator);
         defer {
             var it = series_blocks.valueIterator();
@@ -320,9 +319,8 @@ pub const Compactor = struct {
         if (blocks.len == 0) return 0;
 
         // Partition blocks by file_index to preserve per-stream ordering.
-        // The MergeIterator tie-break is "earliest-added iterator wins",
-        // so we add streams in file_index order — matching the previous
-        // (non-streaming) compactor's emission order for ties.
+        // MergeIterator keeps the point of the last-added stream, so streams
+        // are added in file_index order, oldest writes first.
         var per_file = std.AutoHashMap(usize, std.ArrayList(BlockInfo)).init(self.allocator);
         defer {
             var pf_it = per_file.valueIterator();
@@ -351,8 +349,7 @@ pub const Compactor = struct {
             if (k.* > max_file_idx) max_file_idx = k.*;
         }
 
-        // Walk per_file in ascending file_index order so MergeIterator
-        // ties favour the earlier segment, matching the legacy contract.
+        // Ascending file_index: a newer segment is added later.
         var file_idx: usize = 0;
         while (file_idx <= max_file_idx) : (file_idx += 1) {
             const list = per_file.get(file_idx) orelse continue;
@@ -386,15 +383,7 @@ pub const Compactor = struct {
         try out_buf.ensureTotalCapacity(self.allocator, self.target_block_points);
 
         while (merger.next()) |pt| {
-            // Dedup: same-timestamp entries collapse to the latest
-            // arrival. MergeIterator's ordering puts the highest-
-            // value (or earliest-added on full ties) last, so
-            // overwrite-on-tie matches the previous semantics.
-            if (out_buf.items.len > 0 and out_buf.items[out_buf.items.len - 1].ts == pt.ts) {
-                out_buf.items[out_buf.items.len - 1] = pt;
-            } else {
-                try out_buf.append(self.allocator, pt);
-            }
+            try out_buf.append(self.allocator, pt);
 
             if (out_buf.items.len >= self.target_block_points) {
                 try writer.writeBlock(series_id, out_buf.items);

@@ -852,6 +852,10 @@ pub const Engine = struct {
     /// Held while segment files are removed by retention or copied. Lock
     /// order: this, then `mu`.
     retire: std.Io.Mutex = .init,
+    /// One per memtable shard: an append holds it from its WAL record to its
+    /// insert, so that writes of a series are in the same order in both, and a
+    /// replay ends with the same newest value.
+    series_order: [memtable.NUM_SHARDS]std.Io.Mutex = @splat(.init),
     /// Appends hold this shared from the WAL append to the memtable insert;
     /// rotation holds it exclusive. Lock order: `mu`, then this.
     rotation: std.Io.RwLock = .init,
@@ -1608,6 +1612,9 @@ pub const Engine = struct {
         {
             self.rotation.lockSharedUncancelable(io);
             defer self.rotation.unlockShared(io);
+            const order = &self.series_order[memtable.shardIndex(series_id)];
+            order.lockUncancelable(io);
+            defer order.unlock(io);
 
             var rec = wal_record.WalRecord{
                 .lsn = 0,
@@ -2355,13 +2362,14 @@ pub const Engine = struct {
 
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
         defer input_segs.deinit(self.allocator);
+        var target_level: u8 = undefined;
         var new_seg_id: u64 = 0;
 
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
 
-            try self.collectOverlappingInputsLocked(.{ .source_level = 0, .require_source = false }, &input_segs);
+            target_level = try self.collectOverlappingInputsLocked(.{ .source_level = 0, .require_source = false }, &input_segs);
             if (input_segs.items.len == 0) return;
             new_seg_id = self.man.getNextSegmentId();
         }
@@ -2370,7 +2378,6 @@ pub const Engine = struct {
         // level seen (matches the pure-fan-in semantic). If any L1+
         // segment got folded in via overlap, the output stays at that
         // tier (see `targetLevelForInputs`).
-        const target_level = targetLevelForInputs(input_segs.items, 0);
         try self.runMergeAndCommit(io, input_segs.items, new_seg_id, target_level);
     }
 
@@ -2420,6 +2427,7 @@ pub const Engine = struct {
 
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
         defer input_segs.deinit(self.allocator);
+        var target_level: u8 = undefined;
         var new_seg_id: u64 = 0;
         var l0_count: usize = 0;
 
@@ -2432,7 +2440,7 @@ pub const Engine = struct {
             }
             if (l0_count < kL0CompactionThreshold) return;
 
-            try self.collectOverlappingInputsLocked(.{ .source_level = 0, .require_source = true }, &input_segs);
+            target_level = try self.collectOverlappingInputsLocked(.{ .source_level = 0, .require_source = true }, &input_segs);
             if (input_segs.items.len == 0) return;
             new_seg_id = self.man.getNextSegmentId();
         }
@@ -2440,7 +2448,6 @@ pub const Engine = struct {
         // Background L0 path: same target-level rule as the forced
         // path — climb to L1 by default, but stay at the highest input
         // level when an OoO overlap folded an L1+ segment in.
-        const target_level = targetLevelForInputs(input_segs.items, 0);
         try self.runMergeAndCommit(io, input_segs.items, new_seg_id, target_level);
     }
 
@@ -2464,6 +2471,7 @@ pub const Engine = struct {
 
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
         defer input_segs.deinit(self.allocator);
+        var target_level: u8 = undefined;
         var new_seg_id: u64 = 0;
         var l1_count: usize = 0;
 
@@ -2476,12 +2484,11 @@ pub const Engine = struct {
             }
             if (l1_count < kL1CompactionThreshold) return;
 
-            try self.collectOverlappingInputsLocked(.{ .source_level = 1, .require_source = true }, &input_segs);
+            target_level = try self.collectOverlappingInputsLocked(.{ .source_level = 1, .require_source = true }, &input_segs);
             if (input_segs.items.len == 0) return;
             new_seg_id = self.man.getNextSegmentId();
         }
 
-        const target_level = targetLevelForInputs(input_segs.items, 1);
         try self.runMergeAndCommit(io, input_segs.items, new_seg_id, target_level);
     }
 
@@ -2596,7 +2603,7 @@ pub const Engine = struct {
         self: *Engine,
         policy: InputSelection,
         out: *std.ArrayList(manifest.SegmentMeta),
-    ) !void {
+    ) !u8 {
         // First pass: collect source-level segments and bracket their
         // timestamp range.
         var src_min: i64 = std.math.maxInt(i64);
@@ -2611,7 +2618,7 @@ pub const Engine = struct {
             }
         }
 
-        if (policy.require_source and src_count == 0) return;
+        if (policy.require_source and src_count == 0) return 0;
 
         // Second pass: any HIGHER-level segment overlapping the
         // source range gets folded in. The "overlap" test is the
@@ -2628,15 +2635,69 @@ pub const Engine = struct {
             }
         }
 
-        // Sort by segment id ASCENDING so older LSNs come first.
-        // The compactor's per-(ts) dedup overwrites with later
-        // arrivals, so later (higher) segment ids win — i.e.
-        // newest-write-wins. This is the OoO reconciliation rule.
-        std.mem.sort(manifest.SegmentMeta, out.items, {}, struct {
-            fn lessThan(_: void, a: manifest.SegmentMeta, b: manifest.SegmentMeta) bool {
-                return a.id < b.id;
+        const level = try self.keepNewestOnTopLocked(policy, out);
+        std.mem.sort(manifest.SegmentMeta, out.items, {}, olderThan);
+        return level;
+    }
+
+    /// Whether the writes of `a` are older than those of `b` where the two
+    /// share a timestamp: a higher level first, then the lower id.
+    fn olderThan(_: void, a: manifest.SegmentMeta, b: manifest.SegmentMeta) bool {
+        return if (a.level == b.level) a.id < b.id else a.level > b.level;
+    }
+
+    /// The output of a compaction takes a new id at the returned level. Add to
+    /// `out`, or drop from it, until no segment left outside changes its age
+    /// relative to an input it overlaps. A segment set aside cannot be added:
+    /// the output stays at a level below it, or what would pass it is left
+    /// out. Caller holds `mu`.
+    fn keepNewestOnTopLocked(
+        self: *Engine,
+        policy: InputSelection,
+        out: *std.ArrayList(manifest.SegmentMeta),
+    ) !u8 {
+        var dropped: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer dropped.deinit(self.allocator);
+        var cap: u8 = std.math.maxInt(u8);
+        var level: u8 = 0;
+        changed: while (true) {
+            level = targetLevelForInputs(out.items, policy.source_level);
+            for (out.items) |seg| level = @max(level, seg.level);
+            level = @min(level, cap);
+            for (out.items, 0..) |input, i| {
+                if (input.level > cap) {
+                    try dropped.put(self.allocator, input.id, {});
+                    _ = out.orderedRemove(i);
+                    continue :changed;
+                }
+                others: for (self.man.segments.items) |seg| {
+                    if (seg.max_ts < input.min_ts or seg.min_ts > input.max_ts) continue;
+                    for (out.items) |o| {
+                        if (o.id == seg.id) continue :others;
+                    }
+                    // The output is newer than `seg` when its level is not
+                    // above it: its id is the highest.
+                    const input_newer = olderThan({}, seg, input);
+                    if (input_newer == (level <= seg.level)) continue;
+                    if (!self.isDamagedLocked(seg.id) and !dropped.contains(seg.id) and seg.level <= cap) {
+                        try out.append(self.allocator, seg);
+                    } else if (input_newer and seg.level < cap) {
+                        cap = seg.level;
+                    } else {
+                        try dropped.put(self.allocator, input.id, {});
+                        _ = out.orderedRemove(i);
+                    }
+                    continue :changed;
+                }
             }
-        }.lessThan);
+            break;
+        }
+        if (!policy.require_source) return level;
+        for (out.items) |seg| {
+            if (seg.level == policy.source_level) return level;
+        }
+        out.clearRetainingCapacity();
+        return level;
     }
 
     /// Run the actual merge and commit the result to the manifest.
@@ -2900,7 +2961,8 @@ pub const Engine = struct {
 
     /// Query all points in the inclusive timestamp range
     /// `[start_ts, end_ts]` for `series_id`, returning a `MergeIterator`
-    /// that streams the points in ascending `(ts, value)` order.
+    /// that streams one point per timestamp in ascending order, the newest write
+    /// of each.
     ///
     /// The iterator merges three sources: the active memtable, the
     /// flushing memtable (if any), and every overlapping on-disk
@@ -2954,6 +3016,7 @@ pub const Engine = struct {
         self.query_files.lockSharedUncancelable(io);
         defer self.query_files.unlockShared(io);
 
+        var mems: [2]?iterator.PointIterator = @splat(null);
         const segments = blk: {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
@@ -2963,18 +3026,23 @@ pub const Engine = struct {
             // Copy the live list rather than the optional COW snapshot, whose
             // publication can lag after an allocation failure.
             const segments = try arena.dupe(manifest.SegmentMeta, self.man.segments.items);
-            try queryMemtable(arena, self.active_mem.load(.acquire), series_id, start_ts, end_ts, merge_it, &points_added);
             if (self.flushing_mem) |fm| {
-                try queryMemtable(arena, fm, series_id, start_ts, end_ts, merge_it, &points_added);
+                mems[0] = try queryMemtable(arena, fm, series_id, start_ts, end_ts, &points_added);
             }
+            mems[1] = try queryMemtable(arena, self.active_mem.load(.acquire), series_id, start_ts, end_ts, &points_added);
             break :blk segments;
         };
 
         // Decode without engine.mu. Concurrent queries share the lease;
         // appends and manifest publication can still make progress.
+        // Oldest writes first: the merge keeps the last of a timestamp.
+        std.mem.sort(manifest.SegmentMeta, segments, {}, olderThan);
         for (segments) |seg| {
             if (seg.min_ts > end_ts or seg.max_ts < start_ts) continue;
             try self.querySegment(arena, io, seg, series_id, start_ts, end_ts, merge_it, &points_added);
+        }
+        for (mems) |it| {
+            if (it) |mem_it| try merge_it.addIterator(mem_it);
         }
 
         // Counters are atomic (P-LOCK-005 partial); no lock needed.
@@ -3000,13 +3068,12 @@ pub const Engine = struct {
         series_id: types.SeriesId,
         start_ts: i64,
         end_ts: i64,
-        merge_it: *iterator.MergeIterator,
         points_added: *u64,
-    ) !void {
+    ) !?iterator.PointIterator {
         var sorted_buf = std.ArrayListUnmanaged(types.Point).empty;
         // sorted_buf lives in arena memory; no explicit deinit.
         try mem.copySortedPoints(series_id, arena, &sorted_buf);
-        if (sorted_buf.items.len == 0) return;
+        if (sorted_buf.items.len == 0) return null;
 
         var filtered_pts = std.ArrayListUnmanaged(types.Point).empty;
         for (sorted_buf.items) |pt| {
@@ -3014,12 +3081,12 @@ pub const Engine = struct {
                 try filtered_pts.append(arena, pt);
             }
         }
-        if (filtered_pts.items.len == 0) return;
+        if (filtered_pts.items.len == 0) return null;
 
         points_added.* += filtered_pts.items.len;
         var slice_it = try arena.create(iterator.SliceIterator);
         slice_it.* = .{ .slice = try filtered_pts.toOwnedSlice(arena) };
-        try merge_it.addIterator(slice_it.iterator());
+        return slice_it.iterator();
     }
 
     /// Open `seg` from disk and append any overlapping blocks for
@@ -3089,7 +3156,8 @@ pub const Engine = struct {
             if (block.header.stats.min_ts > end_ts) continue;
 
             const pts = try block.decodePoints(arena);
-            if (!segment.Block.timesAgree(pts, block.header.stats)) {
+            const trusted = segment.Block.timesAgree(pts, block.header.stats);
+            if (!trusted) {
                 try self.noteUntrusted(seg.id, block.header_offset, series_id);
             }
             var filtered_pts = std.ArrayListUnmanaged(types.Point).empty;
@@ -3103,7 +3171,9 @@ pub const Engine = struct {
             points_added.* += filtered_pts.items.len;
             var slice_it = try arena.create(iterator.SliceIterator);
             slice_it.* = .{ .slice = try filtered_pts.toOwnedSlice(arena) };
-            try merge_it.addIterator(slice_it.iterator());
+            var block_points = slice_it.iterator();
+            block_points.keep_all = !trusted;
+            try merge_it.addIterator(block_points);
         }
     }
 
@@ -4892,14 +4962,14 @@ test "Engine: a segment left out as damaged changes no read and fails once per s
         }
         try flushAt(&engine, 1, 5);
 
-        // Reads return every copy of a timestamp; leaving the damaged segment
-        // out of later merges keeps it so.
-        try expectValues(&engine, 1, &.{ 5, 100 });
+        // Reads return the newest copy of a timestamp; leaving the damaged
+        // segment out of later merges keeps it so.
+        try expectValues(&engine, 1, &.{5});
         try std.testing.expect(std.meta.isError(engine.compactAll()));
         try flushAt(&engine, 3, 1);
         try engine.compactAll();
         try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
-        try expectValues(&engine, 1, &.{ 5, 100 });
+        try expectValues(&engine, 1, &.{5});
     }
 
     var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
@@ -4915,7 +4985,7 @@ test "Engine: a segment left out as damaged changes no read and fails once per s
     }
     try waitForCompactions(&engine, 3);
     try std.testing.expectEqual(at_open + 1, failures.load(.acquire));
-    try expectValues(&engine, 1, &.{ 5, 100 });
+    try expectValues(&engine, 1, &.{5});
 }
 
 const PoolGate = struct {
@@ -5599,4 +5669,171 @@ test "Engine: a pause that fails to sync the WAL releases everything" {
     try std.testing.expect(free);
     try std.testing.expect(!engine.compaction_running);
     try engine.appendPoints(1, &.{.{ .ts = 2, .value = 2 }});
+}
+
+fn expectPoints(engine: *Engine, sid: types.SeriesId, expected: []const types.Point) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var it = try engine.queryPoints(arena.allocator(), sid, std.math.minInt(i64), std.math.maxInt(i64));
+    for (expected) |point| try std.testing.expectEqual(@as(?types.Point, point), it.next());
+    try std.testing.expectEqual(@as(?types.Point, null), it.next());
+}
+
+/// One pass of the L1 compaction, without waiting for its trigger.
+fn compactL1Now(engine: *Engine) !void {
+    const io = engine.io;
+    var inputs = std.ArrayList(manifest.SegmentMeta).empty;
+    defer inputs.deinit(std.testing.allocator);
+    engine.mu.lockUncancelable(io);
+    const level = engine.collectOverlappingInputsLocked(.{ .source_level = 1, .require_source = true }, &inputs) catch |err| {
+        engine.mu.unlock(io);
+        return err;
+    };
+    const id = engine.man.getNextSegmentId();
+    engine.mu.unlock(io);
+    if (inputs.items.len == 0) return;
+    try engine.runMergeAndCommit(io, inputs.items, id, level);
+}
+
+test "Engine: the newest write of a timestamp wins, wherever the writes are" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    const newest3 = [_]types.Point{.{ .ts = 10, .value = 3 }};
+    var many: [200]types.Point = undefined;
+    for (&many, 0..) |*p, i| p.* = .{ .ts = @intCast(i), .value = -@as(i64, @intCast(i)) };
+    {
+        var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+        defer engine.deinit();
+        // One batch, two appends, a segment and the memtable, two segments.
+        try engine.appendPoints(1, &.{ .{ .ts = 10, .value = 5 }, .{ .ts = 10, .value = 3 } });
+        try engine.appendPoints(2, &.{.{ .ts = 10, .value = 5 }});
+        try engine.appendPoints(2, &newest3);
+        try engine.appendPoints(3, &.{.{ .ts = 10, .value = 5 }});
+        try engine.appendPoints(4, &.{.{ .ts = 10, .value = 5 }});
+        for (0..200) |i| try engine.appendPoints(5, &.{.{ .ts = @intCast(199 - i), .value = 1000 }});
+        for (many) |p| try engine.appendPoints(5, &.{p});
+        try expectPoints(&engine, 1, &newest3);
+        try expectPoints(&engine, 2, &newest3);
+        try expectPoints(&engine, 5, &many);
+        try engine.flush();
+        try engine.appendPoints(3, &newest3);
+        try engine.appendPoints(4, &newest3);
+        try expectPoints(&engine, 3, &newest3);
+    }
+    {
+        var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+        defer engine.deinit();
+        for (1..5) |sid| try expectPoints(&engine, sid, &newest3);
+        try engine.flush();
+        for (1..5) |sid| try expectPoints(&engine, sid, &newest3);
+        try engine.compactAll();
+        for (1..5) |sid| try expectPoints(&engine, sid, &newest3);
+        try expectPoints(&engine, 5, &many);
+    }
+}
+
+test "Engine: an append reaches the WAL and the memtable in one order per series" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    const mem = engine.active_mem.load(.acquire);
+    const lsn = engine.wal.currentLsn();
+
+    for (&mem.shards) |*shard| shard.mu.lockUncancelable(io);
+    const first = try std.Thread.spawn(.{}, zzAppendTwo, .{&engine});
+    while (engine.wal.currentLsn() == lsn) try io.sleep(.fromMilliseconds(1), .awake);
+    const logged = engine.wal.currentLsn();
+    const second = try std.Thread.spawn(.{}, zzAppendTwo, .{&engine});
+    try io.sleep(.fromMilliseconds(200), .awake);
+    const overtook = engine.wal.currentLsn() != logged;
+    for (&mem.shards) |*shard| shard.mu.unlock(io);
+    first.join();
+    second.join();
+    try std.testing.expect(!overtook);
+}
+
+test "Engine: a compaction of L1 does not outrank newer points in L0" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{.{ .ts = 10, .value = 5 }});
+    try engine.flush();
+    try engine.compactAll();
+    try engine.appendPoints(1, &.{.{ .ts = 10, .value = 3 }});
+    try engine.flush();
+    try compactL1Now(&engine);
+    try expectPoints(&engine, 1, &.{.{ .ts = 10, .value = 3 }});
+}
+
+test "Engine: compaction around a segment set aside keeps the newer points on top" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{.{ .ts = 10, .value = 5 }});
+    try engine.flush();
+    try engine.damaged_segments.append(allocator, engine.man.segments.items[0].id);
+    for (0..2) |_| {
+        try engine.appendPoints(1, &.{.{ .ts = 10, .value = 3 }});
+        try engine.flush();
+    }
+    try engine.compactAll();
+    engine.damaged_segments.clearRetainingCapacity();
+    try expectPoints(&engine, 1, &.{.{ .ts = 10, .value = 3 }});
+    try engine.compactAll();
+    try expectPoints(&engine, 1, &.{.{ .ts = 10, .value = 3 }});
+}
+
+test "Engine: a merged segment does not outrank a newer one of its level" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    // Two L2 segments that share ts 1: the newer one written while the older
+    // one is set aside.
+    try engine.appendPoints(1, &.{ .{ .ts = 1, .value = 5 }, .{ .ts = 30, .value = 0 } });
+    try engine.flush();
+    try engine.compactAll();
+    try compactL1Now(&engine);
+    try engine.damaged_segments.append(allocator, engine.man.segments.items[0].id);
+    try engine.appendPoints(1, &.{.{ .ts = 1, .value = 3 }});
+    try engine.flush();
+    try engine.compactAll();
+    try compactL1Now(&engine);
+    engine.damaged_segments.clearRetainingCapacity();
+    const expected = [_]types.Point{ .{ .ts = 1, .value = 3 }, .{ .ts = 30, .value = 1 } };
+    // A newer point inside the range of the older segment only.
+    try engine.appendPoints(1, &.{.{ .ts = 30, .value = 1 }});
+    try engine.flush();
+    try expectPoints(&engine, 1, &expected);
+    try engine.compactAll();
+    try expectPoints(&engine, 1, &expected);
 }

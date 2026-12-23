@@ -11,6 +11,9 @@ const fs_perm = @import("fs_perm.zig");
 pub const PointIterator = struct {
     ptr: *anyopaque,
     nextFn: *const fn (ptr: *anyopaque) ?types.Point,
+    /// Its points that share a timestamp are all returned: their timestamps
+    /// cannot be trusted to say that they are one point.
+    keep_all: bool = false,
 
     pub fn next(self: PointIterator) ?types.Point {
         return self.nextFn(self.ptr);
@@ -168,16 +171,11 @@ pub const SegmentIterator = struct {
 ///
 /// ## Ordering contract
 ///
-/// `next()` returns points in ascending `(ts, value, iter_index)`
-/// order:
-///   1. lower `ts` first;
-///   2. on equal `ts`, lower `value` first;
-///   3. on equal `(ts, value)` (a full tie), the iterator that was
-///      added EARLIEST via `addIterator` wins. This is the
-///      tie-break behaviour `compaction.zig` relies on for dedup:
-///      with equal `(ts, value)` the chosen point comes from the
-///      earliest-added stream, so later arrivals do not silently
-///      overwrite earlier ones at full ties.
+/// `next()` returns one point per timestamp, in ascending order. Iterators are
+/// added oldest writes first, and each yields its points in ascending `ts`
+/// with a later write after an earlier one. Of the points that share a
+/// timestamp the last one is returned: the newest write. `keep_all` of an
+/// iterator exempts its own points from this.
 ///
 /// ## Implementation
 ///
@@ -226,10 +224,7 @@ pub const MergeIterator = struct {
 
     fn compareHeap(_: void, a: HeapEntry, b: HeapEntry) std.math.Order {
         if (a.point.ts != b.point.ts) return std.math.order(a.point.ts, b.point.ts);
-        if (a.point.value != b.point.value) return std.math.order(a.point.value, b.point.value);
-        // Stable tie-break: the iterator added earliest wins. This
-        // preserves the documented ordering contract used by the
-        // compactor for dedup.
+        // The older iterator first, so that the newer one is popped last.
         return std.math.order(a.iter_index, b.iter_index);
     }
 
@@ -301,8 +296,17 @@ pub const MergeIterator = struct {
     }
 
     pub fn next(self: *MergeIterator) ?types.Point {
+        var result = self.pop() orelse return null;
+        while (self.heap.peek()) |head| {
+            if (head.point.ts != result.point.ts) break;
+            if (head.iter_index == result.iter_index and self.iters.items[head.iter_index].keep_all) break;
+            result = self.pop() orelse break;
+        }
+        return result.point;
+    }
+
+    fn pop(self: *MergeIterator) ?HeapEntry {
         const top = self.heap.pop() orelse return null;
-        const result = top.point;
 
         // Advance the owning iterator and push its new head back.
         // If exhausted, the iterator just drops out of the heap.
@@ -314,11 +318,11 @@ pub const MergeIterator = struct {
                 // is lost). This is a degraded-mode behaviour but
                 // not a correctness violation for the point we are
                 // about to return.
-                return result;
+                return top;
             };
         }
 
-        return result;
+        return top;
     }
 
     pub fn iterator(self: *MergeIterator) PointIterator {
@@ -489,30 +493,20 @@ test "MergeIterator: initCapacity preserves K=10 ordering contract (ENT-001)" {
     try std.testing.expectEqual(@as(usize, K * N), produced);
 }
 
-test "MergeIterator: tie-break favours earliest-added iterator" {
+test "MergeIterator: one point for a repeated timestamp, from the last-added iterator" {
     const allocator = std.testing.allocator;
+    const older = [_]types.Point{.{ .ts = 100, .value = 7 }};
+    const newer = [_]types.Point{ .{ .ts = 100, .value = 9 }, .{ .ts = 100, .value = 2 } };
 
-    // Two iterators with the exact same (ts, value) tuple. The
-    // earliest-added wins per the ordering contract used by the
-    // compactor for dedup correctness.
-    const same1 = [_]types.Point{.{ .ts = 100, .value = 7 }};
-    const same2 = [_]types.Point{.{ .ts = 100, .value = 7 }};
-
-    var it_first = SliceIterator{ .slice = &same1 };
-    var it_second = SliceIterator{ .slice = &same2 };
+    var it_first = SliceIterator{ .slice = &older };
+    var it_second = SliceIterator{ .slice = &newer };
 
     var merger = MergeIterator.init(allocator);
     defer merger.deinit();
-    try merger.addIterator(it_first.iterator()); // index 0 — wins ties.
+    try merger.addIterator(it_first.iterator());
     try merger.addIterator(it_second.iterator());
 
-    // First emission: from earliest-added.
-    const first = merger.next().?;
-    try std.testing.expectEqual(@as(i64, 100), first.ts);
-    try std.testing.expectEqual(@as(i64, 7), first.value);
-    // Second emission: the other identical point.
-    const second = merger.next().?;
-    try std.testing.expectEqual(@as(i64, 100), second.ts);
+    try std.testing.expectEqual(@as(?types.Point, .{ .ts = 100, .value = 2 }), merger.next());
     try std.testing.expect(merger.next() == null);
 }
 
