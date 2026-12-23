@@ -5140,6 +5140,8 @@ test "Engine: a failed flush keeps its points readable and no later flush passes
         try blockSegments(tmp.dir, first, false);
         try engine.flush();
         try std.testing.expectEqual(@as(usize, 3), try countSeries(&engine));
+        // The worker truncates the WAL after `flush` has returned.
+        try waitForFlushWorkers(&engine);
         try copyStore(tmp.dir, crashed.dir);
     }
     try expectExactly(crash_dir, &pool, 3);
