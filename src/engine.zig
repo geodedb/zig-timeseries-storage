@@ -110,6 +110,7 @@ const SegmentReaderCache = struct {
         id: u64,
         path: []const u8,
         encryption: ?segment.EncryptionContext,
+        point_count: u64,
     ) !*segment.SegmentReader {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -127,11 +128,13 @@ const SegmentReaderCache = struct {
         // map is below capacity.
         try self.evictLruLocked();
 
-        const reader = try segment.SegmentReader.initWithEncryption(self.allocator, path, encryption);
-        errdefer {
-            var r = reader;
-            r.deinit();
-        }
+        var reader = try segment.SegmentReader.initWithEncryption(self.allocator, path, encryption);
+        errdefer reader.deinit();
+        // Once per open: a query must not answer from a damaged file.
+        reader.verify(self.allocator, point_count) catch |err| {
+            log.warn("segment {d} is damaged: {s}; queries that reach it fail", .{ id, @errorName(err) });
+            return err;
+        };
 
         self.tick += 1;
         try self.entries.put(self.allocator, id, .{
@@ -2528,7 +2531,12 @@ pub const Engine = struct {
         const enc = try self.buildCompactionEncryption(in_seg_ids, new_seg_id);
         defer if (enc) |e| self.allocator.free(e.inputs);
 
+        const in_points = try self.allocator.alloc(u64, input_segs.len);
+        defer self.allocator.free(in_points);
+        for (input_segs, 0..) |seg, i| in_points[i] = seg.point_count;
+
         var compactor = compaction.Compactor.init(self.allocator, self.pool);
+        compactor.input_points = in_points;
         const out_points = compactor.compactSegmentsWithEncryption(paths.items, out_path, enc) catch |err| {
             std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
             if (compactor.damaged) |damage| {
@@ -2865,7 +2873,7 @@ pub const Engine = struct {
         // P-IO-001 / P-MEM-006: borrow a cached reader instead of
         // opening from scratch. Cache lookup is O(1) under its own
         // mutex; the engine lock is NOT held here.
-        const reader_ptr = try self.reader_cache.acquire(io, seg.id, p, self.segmentEncryptionContext(seg.id));
+        const reader_ptr = try self.reader_cache.acquire(io, seg.id, p, self.segmentEncryptionContext(seg.id), seg.point_count);
         defer self.reader_cache.release(io, seg.id);
 
         // P-ALGO-001 (partial): consult the segment's optional footer
@@ -2878,6 +2886,9 @@ pub const Engine = struct {
         var remaining_blocks: ?u32 = null;
         if (reader_ptr.findSeries(series_id)) |hit| {
             block_it.offset = hit.offset;
+            // The index the block was sealed under, without counting again.
+            block_it.block_index = hit.index orelse 0;
+            if (hit.index != null) block_it.end = hit.offset;
             remaining_blocks = hit.count;
         } else if (reader_ptr.footer != null) {
             // Footer present and the series is not indexed -> the
@@ -3857,8 +3868,8 @@ test "SegmentReaderCache: acquire returns the same reader on hit (P-IO-001)" {
     var cache = SegmentReaderCache.init(allocator, 8);
     defer cache.deinit();
 
-    const a = try cache.acquire(io, 42, path, null);
-    const b = try cache.acquire(io, 42, path, null);
+    const a = try cache.acquire(io, 42, path, null, 0);
+    const b = try cache.acquire(io, 42, path, null, 0);
     // Same pointer = same cached reader; no double-open.
     try std.testing.expectEqual(@intFromPtr(a), @intFromPtr(b));
     cache.release(io, 42);
@@ -3886,7 +3897,7 @@ test "SegmentReaderCache: invalidate closes the entry" {
     var cache = SegmentReaderCache.init(allocator, 8);
     defer cache.deinit();
 
-    _ = try cache.acquire(io, 7, path, null);
+    _ = try cache.acquire(io, 7, path, null, 0);
     cache.release(io, 7);
     try std.testing.expectEqual(@as(u32, 1), cache.entries.count());
 
@@ -3915,7 +3926,7 @@ test "SegmentReaderCache: invalidate defers close for borrowed entries" {
     var cache = SegmentReaderCache.init(allocator, 8);
     defer cache.deinit();
 
-    _ = try cache.acquire(io, 7, path, null);
+    _ = try cache.acquire(io, 7, path, null, 0);
     // Don't release yet — borrowed.
     cache.invalidate(io, 7);
     // Entry must still be present (deferred close).
@@ -4989,4 +5000,67 @@ test "Engine: a record numbered below the checkpoint by 0.2.27 is replayed" {
         try std.testing.expect(try engine.wal.inner.append(buf[0..n]) > engine.man.last_checkpoint_lsn);
     }
     try expectExactly(data_dir, &pool, 3);
+}
+
+/// Two series flushed into one segment, then the second block damaged: the
+/// file cut before it, or a bit of the series id in its header changed.
+/// Compaction and reads must both fail and the segment must stay.
+fn silentDamage(key: ?[32]u8, damage: enum { cut, series_id }) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    const config: EngineConfig = .{ .data_dir = data_dir, .encryption_key = key };
+
+    var segment_id: u64 = undefined;
+    var second: types.SeriesId = undefined;
+    {
+        var engine = try Engine.init(allocator, config, &pool);
+        defer engine.deinit();
+        try engine.appendPoints(1, &.{.{ .ts = 10, .value = 1 }});
+        try flushAt(&engine, 2, 2);
+        segment_id = engine.man.segments.items[0].id;
+        const path = try segment.segmentPath(allocator, data_dir, segment_id);
+        defer allocator.free(path);
+        const offset = blk: {
+            var reader = try segment.SegmentReader.initWithEncryption(allocator, path, engine.segmentEncryptionContext(segment_id));
+            defer reader.deinit();
+            var blocks = reader.iterator();
+            _ = try blocks.next();
+            const block = (try blocks.next()).?;
+            second = block.header.series_id;
+            break :blk block.header_offset;
+        };
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        switch (damage) {
+            .cut => try file.setLength(io, offset),
+            // Series 1 and 2 become 5 and 6: an id the segment does not index.
+            .series_id => try file.writePositionalAll(io, &.{@intCast(second ^ 4)}, offset),
+        }
+    }
+
+    var engine = try Engine.init(allocator, config, &pool);
+    defer engine.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    for ([_]types.SeriesId{ second, second ^ 4 }) |id| {
+        try std.testing.expectError(error.CorruptData, engine.queryPoints(arena.allocator(), id, 10, 10));
+    }
+    try std.testing.expectError(error.CorruptData, engine.compactAll());
+    try std.testing.expectEqual(@as(usize, 1), engine.man.segments.items.len);
+    try std.testing.expectEqual(segment_id, engine.man.segments.items[0].id);
+}
+
+test "Engine: a segment file cut between blocks is neither read nor compacted" {
+    try silentDamage(null, .cut);
+    try silentDamage([_]u8{0x42} ** 32, .cut);
+}
+
+test "Engine: a changed series id in an encrypted block header is neither read nor compacted" {
+    try silentDamage([_]u8{0x42} ** 32, .series_id);
 }

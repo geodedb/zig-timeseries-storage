@@ -156,6 +156,8 @@ pub const FooterEntry = struct {
     series_id: types.SeriesId,
     first_block_offset: u64,
     block_count: u32,
+    /// Index of the first block in the file. Not stored: `verify` finds it.
+    first_index: ?u32 = null,
 
     pub const encoded_size: usize = 16 + 8 + 4; // 28 bytes
 
@@ -187,6 +189,8 @@ pub const FooterLookup = struct {
     /// Number of consecutive blocks (starting at `offset`) that the
     /// writer recorded for this series.
     count: u32,
+    /// Index of the block at `offset`, once the reader has been verified.
+    index: ?u32 = null,
 };
 
 /// In-memory representation of the parsed footer index.
@@ -213,7 +217,7 @@ pub const Footer = struct {
             const mid = lo + (hi - lo) / 2;
             const entry = self.entries[mid];
             if (entry.series_id == series_id) {
-                return .{ .offset = entry.first_block_offset, .count = entry.block_count };
+                return .{ .offset = entry.first_block_offset, .count = entry.block_count, .index = entry.first_index };
             } else if (entry.series_id < series_id) {
                 lo = mid + 1;
             } else {
@@ -909,6 +913,39 @@ pub const SegmentReader = struct {
     pub fn findSeries(self: *const SegmentReader, series_id: types.SeriesId) ?FooterLookup {
         const f = self.footer orelse return null;
         return f.lookup(series_id);
+    }
+
+    /// Check the block headers against the footer and against
+    /// `expected_points`, the manifest's count (0 when unknown). A file cut
+    /// between two blocks, and a header of an encrypted block, which no tag
+    /// covers, pass every other check.
+    pub fn verify(self: *SegmentReader, allocator: Allocator, expected_points: u64) !void {
+        const entries: []FooterEntry = if (self.footer) |f| f.entries else &.{};
+        const seen = try allocator.alloc(u32, entries.len);
+        defer allocator.free(seen);
+        @memset(seen, 0);
+
+        var points: u64 = 0;
+        var blocks = self.iterator();
+        while (try blocks.next()) |block| {
+            if (blocks.offset > self.data_end_offset) return error.UnexpectedEOF;
+            points +|= block.header.stats.count;
+            if (self.footer == null) continue;
+            const i = std.sort.binarySearch(FooterEntry, entries, block.header.series_id, struct {
+                fn order(id: types.SeriesId, entry: FooterEntry) std.math.Order {
+                    return std.math.order(id, entry.series_id);
+                }
+            }.order) orelse return error.CorruptData;
+            if (seen[i] == 0) {
+                if (block.header_offset != entries[i].first_block_offset) return error.CorruptData;
+                entries[i].first_index = block.block_index;
+            }
+            seen[i] += 1;
+        }
+        for (entries, seen) |entry, count| {
+            if (entry.block_count != count) return error.CorruptData;
+        }
+        if (expected_points != 0 and points != expected_points) return error.CorruptData;
     }
 
     /// Block iterator for reading through a segment.

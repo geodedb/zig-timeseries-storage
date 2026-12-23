@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   above both the WAL and the manifest. In a store already in this state, the
   first open recovers the skipped records that are still in the WAL, those
   appended since its last flush. Points a later flush had passed are gone.
+- A segment file cut between two blocks, or one where a bit changed in the
+  series id of an encrypted block, was read and compacted as if it were whole:
+  points disappeared or moved to another series. Each segment is now checked
+  against its footer and the manifest's point count when it is opened and
+  before it is compacted; a difference fails the query or the compaction with
+  `error.CorruptData` and the file is kept.
 - A flush that failed (no space, an fsync error, no memory) discarded its
   memtable, and the next flush took the checkpoint past it: the points were
   gone. `flush` also reported success. The memtable now stays readable and is

@@ -148,6 +148,9 @@ pub const Compactor = struct {
     target_block_points: usize = DEFAULT_TARGET_BLOCK_POINTS,
     /// The input that made the last merge fail, when damage did.
     damaged: ?Damage = null,
+    /// The manifest's point count for each input, in order; 0 or absent when
+    /// unknown.
+    input_points: []const u64 = &.{},
 
     pub const Damage = struct {
         /// Index into `input_paths`.
@@ -225,6 +228,11 @@ pub const Compactor = struct {
                 return err;
             };
             try readers.append(self.allocator, reader);
+            const points = if (i < self.input_points.len) self.input_points[i] else 0;
+            readers.items[i].verify(self.allocator, points) catch |err| {
+                if (isDamage(err)) self.damaged = .{ .input = i, .series_id = null };
+                return err;
+            };
         }
 
         // Map SeriesId -> list of BlockInfo. Each entry retains its
