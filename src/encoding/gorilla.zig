@@ -21,9 +21,6 @@ pub const GorillaEncoder = struct {
     prev_ts: i64,
     prev_delta: i64,
     prev_value: i64,
-    prev_xor: u64,
-    prev_leading: u8,
-    prev_trailing: u8,
 
     /// Lower bound for the initial bitset capacity. Even when the
     /// caller knows zero points, we keep a minimum of 128 bits so the
@@ -74,9 +71,6 @@ pub const GorillaEncoder = struct {
             .prev_ts = 0,
             .prev_delta = 0,
             .prev_value = 0,
-            .prev_xor = 0,
-            .prev_leading = 0,
-            .prev_trailing = 0,
         };
     }
 
@@ -139,9 +133,16 @@ pub const GorillaEncoder = struct {
         self.prev_ts = 0;
         self.prev_delta = 0;
         self.prev_value = 0;
-        self.prev_xor = 0;
-        self.prev_leading = 0;
-        self.prev_trailing = 0;
+    }
+
+    /// Whether a point at `ts` can follow in this block: its delta-of-delta
+    /// has 32 bits. `encodePoint` refuses one that cannot, and the caller
+    /// starts another block, whose first timestamp is stored whole.
+    pub fn fits(self: *const GorillaEncoder, ts: i64) bool {
+        if (self.stats.count == 0) return true;
+        const delta = std.math.sub(i64, ts, self.prev_ts) catch return false;
+        const delta_of_delta = std.math.sub(i64, delta, self.prev_delta) catch return false;
+        return std.math.cast(i32, delta_of_delta) != null;
     }
 
     /// Encode a time-series point using Gorilla compression.
@@ -162,6 +163,7 @@ pub const GorillaEncoder = struct {
         if (self.stats.count >= limits.MAX_POINTS_PER_BLOCK_ABSOLUTE) {
             return error.BlockPointLimitExceeded;
         }
+        if (!self.fits(point.ts)) return error.TimestampDeltaOutOfRange;
         self.stats.count += 1;
         self.stats.sum += @as(i128, point.value);
         if (point.ts < self.stats.min_ts) self.stats.min_ts = point.ts;
@@ -196,15 +198,15 @@ pub const GorillaEncoder = struct {
 
         if (delta_of_delta == 0) {
             try self.writeBit(0);
-        } else if (delta_of_delta >= -63 and delta_of_delta <= 64) {
+        } else if (delta_of_delta >= -63 and delta_of_delta <= 63) {
             try self.writeBits(2, 0b10);
             const v: u64 = @as(u64, @bitCast(@as(i64, delta_of_delta))) & 0x7F;
             try self.writeBits(7, v);
-        } else if (delta_of_delta >= -255 and delta_of_delta <= 256) {
+        } else if (delta_of_delta >= -255 and delta_of_delta <= 255) {
             try self.writeBits(3, 0b110);
             const v: u64 = @as(u64, @bitCast(@as(i64, delta_of_delta))) & 0x1FF;
             try self.writeBits(9, v);
-        } else if (delta_of_delta >= -2047 and delta_of_delta <= 2048) {
+        } else if (delta_of_delta >= -2047 and delta_of_delta <= 2047) {
             try self.writeBits(4, 0b1110);
             const v: u64 = @as(u64, @bitCast(@as(i64, delta_of_delta))) & 0xFFF;
             try self.writeBits(12, v);
@@ -220,44 +222,18 @@ pub const GorillaEncoder = struct {
 
     /// Emit the value portion of a non-first point.
     ///
-    /// Computes `xor = value ^ prev_value` and stores:
-    ///   * `0`            — value unchanged.
-    ///   * `1 0 <bits>`   — XOR fits inside the previous
-    ///     leading/trailing zero envelope (reuse).
-    ///   * `1 1 <leading:5> <bits_count:6> <bits>` — new envelope.
-    /// Updates `prev_value` and (on a new envelope) `prev_leading` /
-    /// `prev_trailing`.
+    /// Computes `xor = value ^ prev_value` and stores `0` when the value is
+    /// unchanged, else `1 0` and the 64 bits of the XOR. `1 1` (a narrower
+    /// envelope) was never written by any version and is refused on decode.
     fn encodeValue(self: *GorillaEncoder, value: i64) !void {
         const xor: u64 = @bitCast(value ^ self.prev_value);
-
         if (xor == 0) {
             try self.writeBit(0);
         } else {
-            try self.writeBit(1);
-
-            const leading = @clz(xor);
-            const trailing = @ctz(xor);
-
-            if (leading >= self.prev_leading and trailing >= self.prev_trailing) {
-                try self.writeBit(0);
-                const significant_bits = 64 - self.prev_leading - self.prev_trailing;
-                const shifted = xor >> @intCast(self.prev_trailing);
-                try self.writeBits(@intCast(significant_bits), shifted);
-            } else {
-                try self.writeBit(1);
-                try self.writeBits(5, leading);
-                const significant_bits = 64 - leading - trailing;
-                try self.writeBits(6, significant_bits);
-                const shifted = xor >> @intCast(trailing);
-                try self.writeBits(@intCast(significant_bits), shifted);
-
-                self.prev_leading = leading;
-                self.prev_trailing = trailing;
-            }
+            try self.writeBits(2, 0b10);
+            try self.writeBits(64, xor);
         }
-
         self.prev_value = value;
-        self.prev_xor = xor;
     }
 
     fn writeBit(self: *GorillaEncoder, bit: u1) !void {
@@ -373,8 +349,6 @@ pub const GorillaDecoder = struct {
     prev_ts: i64,
     prev_delta: i64,
     prev_value: i64,
-    prev_leading: u8,
-    prev_trailing: u8,
     point_count: usize,
     num_points: u32,
 
@@ -386,8 +360,6 @@ pub const GorillaDecoder = struct {
             .prev_ts = 0,
             .prev_delta = 0,
             .prev_value = 0,
-            .prev_leading = 0,
-            .prev_trailing = 0,
             .point_count = 0,
             .num_points = num_points,
         };
@@ -481,6 +453,14 @@ pub const GorillaDecoder = struct {
         return @bitCast(value);
     }
 
+    /// A 7, 9 or 12-bit delta-of-delta. Versions up to 0.2.27 wrote the
+    /// ranges -63..64, -255..256 and -2047..2048, so the pattern that is the
+    /// most negative value in two's complement only ever meant the positive.
+    fn bucketValue(value: u64, bits: u8) i64 {
+        if (value == @as(u64, 1) << @intCast(bits - 1)) return @intCast(value);
+        return signExtend(value, bits);
+    }
+
     /// Decode the next point from the compressed bitstream.
     ///
     /// First point: raw 64-bit ts + raw 64-bit value. Every
@@ -519,19 +499,19 @@ pub const GorillaDecoder = struct {
             if (second_bit == 0) {
                 // Prefix 10: 7-bit value.
                 const raw = try self.readBits(7);
-                delta_of_delta = signExtend(raw, 7);
+                delta_of_delta = bucketValue(raw, 7);
             } else {
                 const third_bit = try self.readBit();
                 if (third_bit == 0) {
                     // Prefix 110: 9-bit value.
                     const raw = try self.readBits(9);
-                    delta_of_delta = signExtend(raw, 9);
+                    delta_of_delta = bucketValue(raw, 9);
                 } else {
                     const fourth_bit = try self.readBit();
                     if (fourth_bit == 0) {
                         // Prefix 1110: 12-bit value.
                         const raw = try self.readBits(12);
-                        delta_of_delta = signExtend(raw, 12);
+                        delta_of_delta = bucketValue(raw, 12);
                     } else {
                         // Prefix 1111: 32-bit value.
                         const raw = try self.readBits(32);
@@ -541,45 +521,20 @@ pub const GorillaDecoder = struct {
             }
         }
 
-        const delta = self.prev_delta + delta_of_delta;
-        const ts = self.prev_ts + delta;
+        const delta = std.math.add(i64, self.prev_delta, delta_of_delta) catch return error.CorruptData;
+        const ts = std.math.add(i64, self.prev_ts, delta) catch return error.CorruptData;
         self.prev_delta = delta;
         self.prev_ts = ts;
         return ts;
     }
 
-    /// Read the XOR value prefix code and reconstruct the absolute
-    /// value. Updates `prev_value` and (on a new envelope)
-    /// `prev_leading` / `prev_trailing`.
+    /// Read the XOR value prefix code and reconstruct the absolute value.
     fn decodeValue(self: *GorillaDecoder) !i64 {
-        const xor_control = try self.readBit();
-        var value: i64 = undefined;
-        if (xor_control == 0) {
-            // XOR is 0: same value as previous.
-            value = self.prev_value;
-        } else {
-            const xor_type = try self.readBit();
-            var xor: u64 = undefined;
-            if (xor_type == 0) {
-                // Reuse previous leading/trailing: read significant bits.
-                const significant_bits = 64 - @as(u8, self.prev_leading) - @as(u8, self.prev_trailing);
-                const shifted = try self.readBits(significant_bits);
-                xor = shifted << @intCast(self.prev_trailing);
-            } else {
-                // New leading/trailing.
-                const leading: u8 = @intCast(try self.readBits(5));
-                const significant_bits: u8 = @intCast(try self.readBits(6));
-                const trailing: u8 = 64 - leading - significant_bits;
-                const shifted = try self.readBits(significant_bits);
-                xor = shifted << @intCast(trailing);
-                self.prev_leading = leading;
-                self.prev_trailing = trailing;
-            }
-            value = self.prev_value ^ @as(i64, @bitCast(xor));
-        }
-
-        self.prev_value = value;
-        return value;
+        if (try self.readBit() == 0) return self.prev_value;
+        // `1 1` was never written.
+        if (try self.readBit() != 0) return error.CorruptData;
+        self.prev_value ^= @as(i64, @bitCast(try self.readBits(64)));
+        return self.prev_value;
     }
 
     /// Decode all points from the compressed bitstream.
@@ -884,4 +839,51 @@ test "GorillaEncoder: refuses to grow past the absolute point cap" {
         error.BlockPointLimitExceeded,
         enc.encodePoint(.{ .ts = 1, .value = 1 }),
     );
+}
+
+test "GorillaEncoder: a delta-of-delta at the top of a bucket round-trips" {
+    const a = std.testing.allocator;
+    for ([_]i64{ -2048, -2047, -256, -255, -64, -63, 63, 64, 65, 255, 256, 257, 2047, 2048, 2049, std.math.maxInt(i32), std.math.minInt(i32) }) |dod| {
+        var enc = try GorillaEncoder.init(a);
+        defer enc.deinit();
+        const step: i64 = 1 << 32;
+        // prev_delta must not itself need a new block.
+        const pts = [_]types.Point{
+            .{ .ts = step, .value = 1 },
+            .{ .ts = step + 5000, .value = 2 },
+            .{ .ts = step + 5000 + 5000, .value = 2 },
+            .{ .ts = step + 10_000 + 5000 +| dod, .value = 3 },
+        };
+        var sent: usize = 0;
+        while (sent < pts.len and enc.fits(pts[sent].ts)) : (sent += 1) try enc.encodePoint(pts[sent]);
+        const data = try enc.getCompressedData(a);
+        defer a.free(data);
+        var dec = GorillaDecoder.init(data, @intCast(sent));
+        const got = try dec.decodeAll(a);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(types.Point, pts[0..sent], got);
+    }
+}
+
+test "GorillaEncoder: a point too far from the one before is refused, not truncated" {
+    var enc = try GorillaEncoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try enc.encodePoint(.{ .ts = std.math.minInt(i64), .value = 1 });
+    try std.testing.expectError(error.TimestampDeltaOutOfRange, enc.encodePoint(.{ .ts = std.math.maxInt(i64), .value = 2 }));
+    try std.testing.expectError(error.TimestampDeltaOutOfRange, enc.encodePoint(.{ .ts = std.math.minInt(i64) + (1 << 32), .value = 2 }));
+    try std.testing.expectEqual(@as(u32, 1), enc.stats.count);
+}
+
+test "GorillaDecoder: a delta that overflows and a narrower value envelope are corrupt" {
+    // Raw first point at maxInt(i64), then prefix 10 with a step of 1.
+    var overflow = [_]u8{0} ** 18;
+    std.mem.writeInt(u64, overflow[0..8], std.math.maxInt(i64), .big);
+    overflow[16] = 0b1000_0001;
+    var dec = GorillaDecoder.init(&overflow, 2);
+    try std.testing.expectError(error.CorruptData, dec.decodeAll(std.testing.allocator));
+    // dod 0, then `1 1`.
+    var envelope = [_]u8{0} ** 20;
+    envelope[16] = 0b0110_0000;
+    var other = GorillaDecoder.init(&envelope, 2);
+    try std.testing.expectError(error.CorruptData, other.decodeAll(std.testing.allocator));
 }

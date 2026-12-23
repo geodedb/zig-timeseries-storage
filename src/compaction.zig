@@ -64,8 +64,25 @@ const BlockStreamIterator = struct {
                 self.failed_input = blk.file_index;
                 return null;
             };
+            if (!matchesHeader(self.current_points, blk.block.header.stats)) {
+                self.failed = error.BlockCorrupted;
+                self.failed_input = blk.file_index;
+                return null;
+            }
             self.pos = 0;
         }
+    }
+
+    /// False for a block written with a truncated gap, whose header is what
+    /// can still repair it: it must not be rewritten.
+    fn matchesHeader(points: []const types.Point, stats: anytype) bool {
+        var lowest: i64 = std.math.maxInt(i64);
+        var highest: i64 = std.math.minInt(i64);
+        for (points) |p| {
+            lowest = @min(lowest, p.ts);
+            highest = @max(highest, p.ts);
+        }
+        return points.len == stats.count and lowest == stats.min_ts and highest == stats.max_ts;
     }
 
     fn deinit(self: *BlockStreamIterator) void {
@@ -590,4 +607,32 @@ test "Compactor: only failures of the machine are not damage" {
     for ([_]anyerror{ error.BlockCorrupted, error.DecryptionFailed, error.EndOfStream, error.NotYetThoughtOf }) |err| {
         try std.testing.expect(Compactor.isDamage(err));
     }
+}
+
+// A block whose points disagree with its header was written with a truncated
+// gap. The header is what repairs it, so it must not be rewritten.
+test "Compactor: a block that decodes past its header is kept, not rewritten" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [2][128]u8 = undefined;
+    const in = try std.fmt.bufPrint(&buf[0], ".zig-cache/tmp/{s}/1.tsseg", .{&tmp.sub_path});
+    const out = try std.fmt.bufPrint(&buf[1], ".zig-cache/tmp/{s}/2.tsseg", .{&tmp.sub_path});
+    const enc: segment.EncryptionContext = .{ .key = [_]u8{7} ** 32, .graph_uuid = [_]u8{5} ** 16, .segment_id = 1 };
+    {
+        var w = try segment.SegmentWriter.initWithEncryption(a, in, enc);
+        defer w.deinit();
+        try w.writeBlock(10, &.{ .{ .ts = 1000, .value = 1 }, .{ .ts = 2000, .value = 2 } });
+        try w.sync();
+    }
+    {
+        // max_ts, which the tag does not cover.
+        const file = try std.Io.Dir.cwd().openFile(std.testing.io, in, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, &std.mem.toBytes(std.mem.nativeToLittle(i64, 1 << 40)), 8 + 24);
+    }
+    var pool = try thread_pool.ThreadPool.init(a, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var compactor = Compactor.init(a, &pool);
+    try std.testing.expectError(error.BlockCorrupted, compactor.compactSegmentsWithEncryption(&.{in}, out, .{ .inputs = &.{enc}, .output = enc }));
 }

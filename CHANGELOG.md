@@ -26,11 +26,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written by 0.2.27, read correctly without being rewritten.
 - A block of an encrypted segment that failed to decode after decryption
   released its buffer twice, which could stop the process.
+- A delta-of-delta of exactly 64, 256 or 2048 was read back negative, moving
+  that timestamp and every later one in the block. Blocks already written now
+  read correctly without being rewritten.
+- A delta-of-delta outside 32 bits (with millisecond timestamps, a change of
+  step of more than about 24.8 days) was stored truncated. A series now starts
+  a new block at such a point. **Blocks already written this way keep wrong
+  timestamps, from that point to the end of the block.**
+- Timestamps near the limits of `i64` overflowed in the encoder.
+
+### Changed
+
+- Compaction treats a block whose decoded timestamps or count differ from its
+  header as damaged and keeps the segment, so that a truncated block is not
+  rewritten: its header is what still records the true range.
+- The decoder answers `error.CorruptData` for a code no encoder writes and for
+  a delta that overflows.
 
 ### Upgrading
 
 - The on-disk format is unchanged: 0.2.27 opens a store written by this version.
-  Copy the data directory before the first start.
+  Going back to 0.2.27 brings the faults above back, and its compaction
+  rewrites what it misreads. Copy the data directory before the first start.
 
 ## [0.2.27] - 2026-12-21
 

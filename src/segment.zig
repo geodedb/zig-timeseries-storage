@@ -567,7 +567,6 @@ pub const SegmentWriter = struct {
         // because the optional unwrap can produce a value copy.
         const encoder: *gorilla.GorillaEncoder = blk: {
             if (self.encoder) |*existing| {
-                existing.reset();
                 break :blk existing;
             }
             self.encoder = try gorilla.GorillaEncoder.initForPoints(self.allocator, points.len);
@@ -581,10 +580,20 @@ pub const SegmentWriter = struct {
             unreachable;
         };
 
-        for (points) |p| {
-            try encoder.encodePoint(p);
+        // A point too far from the one before starts another block.
+        var rest = points;
+        while (rest.len > 0) {
+            var held: usize = 0;
+            encoder.reset();
+            while (held < rest.len and encoder.fits(rest[held].ts)) : (held += 1) {
+                try encoder.encodePoint(rest[held]);
+            }
+            try self.writeEncoded(series_id, encoder);
+            rest = rest[held..];
         }
+    }
 
+    fn writeEncoded(self: *SegmentWriter, series_id: types.SeriesId, encoder: *gorilla.GorillaEncoder) !void {
         const plaintext = try encoder.getCompressedData(self.allocator);
         defer self.allocator.free(plaintext);
 
@@ -1872,4 +1881,92 @@ test "Segment: a failed decode of an encrypted block frees its buffers once" {
     var it = reader.iterator();
     const blk = (try it.next()).?;
     try std.testing.expect(std.meta.isError(blk.decodePoints(a)));
+}
+
+/// Sorted points whose steps sit on and around every encoding boundary, with
+/// gaps no block can hold and, at times, the ends of i64.
+fn randomSeries(random: std.Random, out: []types.Point) []types.Point {
+    const steps = [_]i64{ 0, 1, 63, 64, 65, 255, 256, 257, 1000, 2047, 2048, 2049, 1 << 31, 1 << 32, 1 << 45, 1 << 62 };
+    var at: i64 = if (random.boolean()) std.math.minInt(i64) else random.intRangeAtMost(i64, -1000, 1_800_000_000_000);
+    var n: usize = 0;
+    var step: i64 = 1000;
+    while (n < out.len) {
+        out[n] = .{ .ts = at, .value = if (random.boolean()) random.int(i64) else 7 };
+        n += 1;
+        step = switch (random.intRangeAtMost(u8, 0, 3)) {
+            0 => step,
+            1 => 1000 + random.intRangeAtMost(i64, -100, 100),
+            2 => step +| steps[random.uintLessThan(usize, 12)],
+            else => steps[random.uintLessThan(usize, steps.len)],
+        };
+        at = std.math.add(i64, at, step) catch break;
+    }
+    return out[0..n];
+}
+
+test "Segment: random and extreme series read back exactly, by scan and by footer" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var prng = std.Random.DefaultPrng.init(0x7515);
+    for (0..300) |round| {
+        const path = try std.fmt.allocPrint(a, "{s}/{d}.tsseg", .{ dir, round });
+        defer a.free(path);
+        const enc: ?EncryptionContext = if (round % 2 == 0) null else .{ .key = [_]u8{3} ** 32, .graph_uuid = [_]u8{4} ** 16, .segment_id = round };
+        var buffers: [3][120]types.Point = undefined;
+        var series: [3][]types.Point = undefined;
+        for (&series, &buffers) |*s, *b| s.* = randomSeries(prng.random(), b[0..prng.random().intRangeAtMost(usize, 1, b.len)]);
+        {
+            var w = if (enc) |e| try SegmentWriter.initWithEncryption(a, path, e) else try SegmentWriter.init(a, path);
+            defer w.deinit();
+            for (series, 1..) |s, id| try w.writeBlock(id, s);
+            try w.sync();
+        }
+        var reader = try SegmentReader.initWithEncryption(a, path, enc);
+        defer reader.deinit();
+        for (series, 1..) |want, id| {
+            const hit = reader.findSeries(id).?;
+            var blocks = reader.iterator();
+            blocks.offset = hit.offset;
+            var got: std.ArrayList(types.Point) = .empty;
+            defer got.deinit(a);
+            for (0..hit.count) |_| {
+                const block = (try blocks.next()).?;
+                const points = try block.decodePoints(a);
+                defer a.free(points);
+                try std.testing.expectEqual(points[0].ts, block.header.stats.min_ts);
+                try std.testing.expectEqual(points[points.len - 1].ts, block.header.stats.max_ts);
+                try got.appendSlice(a, points);
+            }
+            try std.testing.expectEqualSlices(types.Point, want, got.items);
+        }
+    }
+}
+
+// Written by timeseries-storage 0.2.27: steps of 1000, 1064, 1320, 3368 and
+// 3368 ms in series 7, and of 64 ms in series 9.
+const written_by_0_2_27 = "545353454730303207000000000000000000000000000000e803000000000000702b00000000000006000000feffffffffffffff04000000000000000a0000000000000000000000000000000100000000000000040000000000000030000000707208bb00000000000003e80000000000000001e3e8502ffffffffffffffffd00bfffffffffffffff7a0008000000000000001c0900000000000000000000000000000078ecfffffffffffff8ecffffffffffff030000000000000000000080ffffffffffffff7fffffffffffffffffffffffffffffffffffffffffffffff7f000000000000000022000000d0cfee06ffffffffffffec787fffffffffffffffa05fffffffffffffffea00000000000000000200000007000000000000000000000000000000080000000000000001000000090000000000000000000000000000009400000000000000010000009b1572c312010000000000000a09094745534554";
+
+test "Segment: blocks written by 0.2.27 read back as written" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes: [written_by_0_2_27.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, written_by_0_2_27);
+    try tmp.dir.writeFile(io, .{ .sub_path = "old.tsseg", .data = &bytes });
+    const path = try tmp.dir.realPathFileAlloc(io, "old.tsseg", a);
+    defer a.free(path);
+    var reader = try SegmentReader.initWithEncryption(a, path, null);
+    defer reader.deinit();
+    var blocks = reader.iterator();
+    const first = try (try blocks.next()).?.decodePoints(a);
+    defer a.free(first);
+    try std.testing.expectEqualSlices(types.Point, &.{ .{ .ts = 1000, .value = 1 }, .{ .ts = 2000, .value = 1 }, .{ .ts = 3064, .value = -2 }, .{ .ts = 4384, .value = 3 }, .{ .ts = 7752, .value = 3 }, .{ .ts = 11120, .value = 4 } }, first);
+    const second = try (try blocks.next()).?.decodePoints(a);
+    defer a.free(second);
+    try std.testing.expectEqualSlices(types.Point, &.{ .{ .ts = -5000, .value = std.math.maxInt(i64) }, .{ .ts = -4936, .value = std.math.minInt(i64) }, .{ .ts = -4872, .value = 0 } }, second);
 }
