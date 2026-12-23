@@ -1838,6 +1838,7 @@ pub const Engine = struct {
             error.DecryptionFailed,
             error.CorruptData,
             error.EndOfStream,
+            error.UnexpectedEOF,
             error.BlockTooLarge,
             error.InvalidMagic,
             error.InvalidFile,
@@ -5215,4 +5216,29 @@ test "Engine: a segment that cannot be opened is set aside as damaged" {
     try std.testing.expectEqual(@as(usize, 1), aside.len);
     try std.testing.expectEqual(bad, aside[0].segment_id);
     try std.testing.expectEqual(.damaged, aside[0].reason);
+}
+
+test "Engine: a segment cut inside a block counts as an integrity failure" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+
+    try flushAt(&engine, 1, 1);
+    var buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, "{d}.tsseg", .{engine.man.segments.items[0].id});
+    {
+        const file = try tmp.dir.openFile(io, name, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setLength(io, segment.SEGMENT_MAGIC.len + segment.BlockHeader.encoded_size + 1);
+    }
+    for (0..3) |_| try flushAt(&engine, 2, 2);
+    try waitForCompactions(&engine, 1);
+    try std.testing.expectEqual(@as(u64, 1), engine.stats().segment_integrity_failures);
 }

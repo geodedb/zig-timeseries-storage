@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   space or descriptors, an I/O or permission error, a busy device and
   cancellation.
 - `error.DecryptionFailed`, `error.CorruptData`, `error.EndOfStream` and
-  `error.BlockTooLarge` count as segment integrity failures. A block that ends
+  `error.BlockTooLarge` and `error.UnexpectedEOF` count as segment integrity
+  failures. A block that ends
   before its last point is damage like any other.
 - In an encrypted segment holding several series, only the first one in the
   file could be read through the footer index; the others answered
