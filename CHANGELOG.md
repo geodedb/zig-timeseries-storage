@@ -68,8 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that point to the end of the block, and no error says so.** The only source
   for the right values is a copy from before.
 - One such case is repaired when read, and written correctly by compaction: a
-  block with exactly one step backwards whose header maximum is 2^32 past its
-  last timestamp, which is what a single gap of 2^31 to 2^32 - 1 (with
+  block with exactly one step backwards, no step forwards of 2^32 or more, and
+  a header maximum 2^32 past its last timestamp, which is what a single gap of 2^31 to 2^32 - 1 (with
   milliseconds, 24.8 to 49.7 days) leaves. Other blocks whose timestamps are
   out of order or disagree with their header are read as before, logged once
   as "timestamps cannot be trusted" with series and segment, and counted in

@@ -1069,15 +1069,21 @@ pub const Block = struct {
 
     /// 0.2.27 kept 32 bits of a delta-of-delta, so a gap of 2^31 to 2^32 - 1
     /// read as a step backwards with every later timestamp 2^32 short. Undone
-    /// only where that is the one reading: a single backward step, and the
-    /// header's maximum 2^32 past the last timestamp. A block of this version
+    /// only where that is the one reading: a single backward step, no forward
+    /// step of 2^32 or more, and the header's maximum 2^32 past the last
+    /// timestamp. A block of this version
     /// decodes to its header and never matches.
     fn repairLongGap(points: []types.Point, stats: gorilla.BlockStats) void {
         const wrap = 1 << 32;
         if (points.len < 2 or stats.max_ts -| points[points.len - 1].ts != wrap) return;
         var gap: ?usize = null;
         for (1..points.len) |i| {
-            if (points[i].ts >= points[i - 1].ts) continue;
+            if (points[i].ts >= points[i - 1].ts) {
+                // A forward step this large is another long gap: the header
+                // no longer tells which steps wrapped.
+                if (points[i].ts -| points[i - 1].ts >= wrap) return;
+                continue;
+            }
             if (gap != null) return;
             gap = i;
         }

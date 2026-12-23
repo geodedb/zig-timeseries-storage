@@ -5400,3 +5400,39 @@ test "Segment: no block written by this version is taken for a long gap" {
     }
     for (sets, seen) |times, n| try std.testing.expectEqual(times.len, n);
 }
+
+/// Three long gaps in one block, as written by 0.2.27: it reads with one
+/// backward step and a header maximum 2^32 past the last timestamp.
+const three_gap_segment = "5453534547303032010000000000000000000000000000000098f73e5d01000022b768666101000006000000000000000000000005000000000000000f000000000000000000000000000000000000000000000005000000000000004c00000008779a100000015d3ef798000000000000000000ff99a83f980000000000000007de978d5020000000000000003f45e353f780000000000000007d189374c2000000000000000740000000000000002001000000010000000000000000000000000000000800000000000000010000009c100546b0000000000000000a09094745534554";
+
+test "Engine: several long gaps in one block are never repaired" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var bytes: [three_gap_segment.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, three_gap_segment);
+    {
+        const path = try segment.segmentPath(allocator, data_dir, 1);
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = &bytes });
+        var man = try manifest.Manifest.init(allocator, data_dir);
+        defer man.deinit();
+        man.next_segment_id = 2;
+        try man.addSegment(.{ .id = 1, .min_ts = 1_500_000_000_000, .max_ts = 1_517_841_594_146, .level = 0, .point_count = 6 });
+        try man.save();
+    }
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var it = try engine.queryPoints(arena.allocator(), 1, std.math.minInt(i64), std.math.maxInt(i64));
+    for ([_]i64{ 1500000000000, 1499892685817, 1501838366002, 1504956572258, 1509251599554, 1513546626850 }) |ts| {
+        try std.testing.expectEqual(ts, it.next().?.ts);
+    }
+    try std.testing.expectEqual(@as(u64, 1), engine.stats().untrusted_blocks);
+}
