@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file could be read through the footer index; the others answered
   `error.DecryptionFailed`. No data was lost: such files, including those
   written by 0.2.27, read correctly without being rewritten.
+- A point appended while a flush was running could be lost. The flush took
+  its WAL checkpoint after writing the segment, so it covered records whose
+  points were only in the new memtable: a crash or a clean close (which does
+  not flush that memtable) dropped them. The checkpoint is now taken when the
+  memtable is swapped out.
 - A block of an encrypted segment that failed to decode after decryption
   released its buffer twice, which could stop the process.
 - A delta-of-delta of exactly 64, 256 or 2048 was read back negative, moving
