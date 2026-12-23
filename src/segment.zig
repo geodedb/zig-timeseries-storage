@@ -1073,12 +1073,11 @@ pub const Block = struct {
         std.mem.writeInt(u32, aad[27..31], self.block_index, .little);
 
         const plaintext = try allocator.alloc(u8, self.header.data_len);
-        errdefer allocator.free(plaintext);
+        defer allocator.free(plaintext);
         // FIPS-0006: block AES-256-GCM open via the seam.
         crypto_backend.Aead.open(.aes_256_gcm, &enc.key, &nonce, &aad, ciphertext, &tag, plaintext) catch {
             return error.DecryptionFailed;
         };
-        defer allocator.free(plaintext);
 
         var decoder = gorilla.GorillaDecoder.init(plaintext, self.header.stats.count);
         return decoder.decodeAll(allocator);
@@ -1846,4 +1845,31 @@ test "Segment: every series of an encrypted segment written by 0.2.27 is read by
         try std.testing.expectEqual(@as(usize, 2), points.len);
         try std.testing.expectEqual(@as(i64, @intCast(id)), points[1].value);
     }
+}
+
+// The testing allocator reports a second free of the same buffer.
+test "Segment: a failed decode of an encrypted block frees its buffers once" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/c.tsseg", .{&tmp.sub_path});
+    const enc: EncryptionContext = .{ .key = [_]u8{7} ** 32, .graph_uuid = [_]u8{5} ** 16, .segment_id = 1 };
+    {
+        var w = try SegmentWriter.initWithEncryption(a, path, enc);
+        defer w.deinit();
+        try w.writeBlock(1, &.{ .{ .ts = 1000, .value = 1 }, .{ .ts = 2000, .value = 2 } });
+        try w.sync();
+    }
+    {
+        // The count, which the tag does not cover.
+        const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, &.{ 0, 1, 0, 0 }, 8 + 32);
+    }
+    var reader = try SegmentReader.initWithEncryption(a, path, enc);
+    defer reader.deinit();
+    var it = reader.iterator();
+    const blk = (try it.next()).?;
+    try std.testing.expect(std.meta.isError(blk.decodePoints(a)));
 }

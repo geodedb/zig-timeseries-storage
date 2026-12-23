@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file could be read through the footer index; the others answered
   `error.DecryptionFailed`. No data was lost: such files, including those
   written by 0.2.27, read correctly without being rewritten.
+- A block of an encrypted segment that failed to decode after decryption
+  released its buffer twice, which could stop the process.
 
 ### Upgrading
 
