@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file could be read through the footer index; the others answered
   `error.DecryptionFailed`. No data was lost: such files, including those
   written by 0.2.27, read correctly without being rewritten.
+- A flush that failed (no space, an fsync error, no memory) discarded its
+  memtable, and the next flush took the checkpoint past it: the points were
+  gone. `flush` also reported success. The memtable now stays readable and is
+  retried, `flush` returns the error, and while the retry fails `appendPoints`
+  refuses further points once the memtable is full.
 - A point appended while a flush was running could be lost. The flush took
   its WAL checkpoint after writing the segment, so it covered records whose
   points were only in the new memtable: a crash or a clean close (which does

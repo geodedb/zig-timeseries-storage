@@ -819,6 +819,11 @@ pub const Engine = struct {
     /// The WAL LSN up to which `flushing_mem` and the segments hold every
     /// record. Read with `rotation` held, so it cannot drift from the swap.
     flushing_lsn: u64 = 0,
+    /// Why the flush of `flushing_mem` failed, until it is retried. The
+    /// memtable stays in the slot, so it is readable and nothing checkpoints
+    /// past it. Guarded by `mu`; `flush_failed` mirrors it for appends.
+    flush_error: ?anyerror = null,
+    flush_failed: std.atomic.Value(bool) = .init(false),
     /// Appends hold this shared from the WAL append to the memtable insert;
     /// rotation holds it exclusive. Lock order: `mu`, then this.
     rotation: std.Io.RwLock = .init,
@@ -1410,7 +1415,9 @@ pub const Engine = struct {
         // trigger) after that point. Waiting on
         // `flush_workers_active == 0` ensures the worker has fully
         // exited before we tear down `self.wal` / `self.man`.
-        while (self.flushing_mem != null or self.compaction_running or self.flush_workers_active > 0) {
+        while ((self.flushing_mem != null and self.flush_error == null) or
+            self.compaction_running or self.flush_workers_active > 0)
+        {
             self.done_cv.waitUncancelable(io, &self.mu);
         }
 
@@ -1530,6 +1537,14 @@ pub const Engine = struct {
         // WAL fsync this call ultimately amortises into.
         const t_start = nowMonotonicNs();
         const io = self.io;
+
+        // A failed flush is retried before a full memtable takes more, and
+        // the append is refused while it keeps failing.
+        if (self.flush_failed.load(.acquire)) {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.active_mem.load(.acquire).shouldFlush()) try self.drainFlushLocked(io);
+        }
 
         // P-LOCK-005: take `engine.mu` ONLY for the strict-OoO check
         // (which touches the per-series watermark map). The default
@@ -1690,28 +1705,45 @@ pub const Engine = struct {
     /// Honours back-pressure: parks on `done_cv` when a previous
     /// flush is still in flight. Must be called with `self.mu` held.
     fn maybeTriggerFlushLocked(self: *Engine, io: std.Io) !void {
-        const current = self.active_mem.load(.acquire);
-        while (current.shouldFlush() and self.flushing_mem != null) {
+        // Reload after every wait: the memtable seen before may be gone.
+        while (true) {
+            if (!self.active_mem.load(.acquire).shouldFlush()) return;
+            if (self.flushing_mem == null) break;
+            if (self.flush_error != null) return;
             self.done_cv.waitUncancelable(io, &self.mu);
         }
-        const cur2 = self.active_mem.load(.acquire);
-        if (!cur2.shouldFlush()) return;
-
         try self.rotateLocked(io);
+        // The points are accepted; a failed submit leaves them to a retry.
+        self.scheduleFlushLocked(io) catch {};
+    }
+
+    /// Submit the flush of `flushing_mem`. Caller holds `mu`.
+    fn scheduleFlushLocked(self: *Engine, io: std.Io) !void {
+        self.flush_error = null;
+        self.flush_failed.store(false, .release);
         _ = self.pool.submit(flushWorker, self, .{}) catch |err| {
-            // Roll back: the new memtable is the survivor, the old
-            // memtable is freed. We do NOT reinstate the old as
-            // active because writers may have already observed the
-            // new pointer between the store above and the failure
-            // here — reverting would split insertions across two
-            // live memtables.
-            const old = self.flushing_mem.?;
-            old.deinit();
-            self.allocator.destroy(old);
-            self.flushing_mem = null;
-            self.done_cv.broadcast(io);
+            self.flushFailedLocked(io, err);
             return err;
         };
+    }
+
+    fn flushFailedLocked(self: *Engine, io: std.Io, err: anyerror) void {
+        self.flush_error = err;
+        self.flush_failed.store(true, .release);
+        self.recordBackgroundErrorLocked(.flush, err);
+        self.done_cv.broadcast(io);
+    }
+
+    /// Wait until the memtable in the flushing slot, if any, is on disk,
+    /// retrying it if its flush failed. Caller holds `mu`.
+    fn drainFlushLocked(self: *Engine, io: std.Io) !void {
+        if (self.flushing_mem == null) return;
+        const done = self.flushes_completed;
+        if (self.flush_error != null) try self.scheduleFlushLocked(io);
+        while (self.flushes_completed == done) {
+            if (self.flush_error) |err| return err;
+            self.done_cv.waitUncancelable(io, &self.mu);
+        }
     }
 
     /// Swap in an empty memtable and put the full one in the flushing slot,
@@ -1753,20 +1785,10 @@ pub const Engine = struct {
         const t_start = nowMonotonicNs();
         self.flushInternal() catch |err| {
             self.mu.lockUncancelable(io);
-            if (self.flushing_mem) |fm| {
-                fm.deinit();
-                self.allocator.destroy(fm);
-            }
-            self.flushing_mem = null;
-            // A failed flush still counts as a completed scheduling
-            // round so flush() callers are not stuck waiting forever
-            // for a flush that errored out. Counter likewise bumps —
-            // operators want to see failed flushes in the rate too.
-            self.flushes_completed += 1;
+            // The memtable stays in the slot for a retry.
             _ = self.counters.flush_count.fetchAdd(1, .release);
             _ = self.counters.flush_total_ns.fetchAdd(nowMonotonicNs() - t_start, .release);
-            self.recordBackgroundErrorLocked(.flush, err);
-            self.done_cv.broadcast(io);
+            self.flushFailedLocked(io, err);
             self.mu.unlock(io);
         };
 
@@ -1899,55 +1921,24 @@ pub const Engine = struct {
     /// `flush()` callers will queue up behind one another.
     ///
     /// Errors: thread-pool submission failure or any WAL/segment I/O
-    /// error bubbles up. On error the engine state is consistent and
-    /// the call may be retried.
+    /// error bubbles up. On error the points stay readable and in the
+    /// WAL, and the call may be retried.
     pub fn flush(self: *Engine) !void {
         const io = self.io;
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
-        // Snapshot the current completion counter and decide what the
-        // target value must be before we can return. The target rises
-        // by one for every flush we submit OR are already waiting on.
-        //
-        // Three cases:
-        //  1. Active memtable has data AND no flush is in flight —
-        //     submit one, target = completed + 1.
-        //  2. Active memtable has data AND a flush is in flight —
-        //     wait for the in-flight one to drain the slot, then
-        //     submit ours. Target = completed + 2 (two flushes will
-        //     finish before we can return: theirs + ours).
-        //  3. Active memtable empty AND no flush in flight — no-op
-        //     return.
-        //  4. Active memtable empty AND a flush in flight — wait for
-        //     it. Target = completed + 1.
-        var target: u64 = self.flushes_completed;
-        if (self.flushing_mem != null) target += 1;
-
-        const current_active = self.active_mem.load(.acquire);
-        if (current_active.point_count.load(.acquire) > 0) {
-            // Wait for any in-flight flush to release the slot.
-            while (self.flushing_mem != null) {
-                self.done_cv.waitUncancelable(io, &self.mu);
-            }
-            try self.rotateLocked(io);
-            target = self.flushes_completed + 1;
-            _ = self.pool.submit(flushWorker, self, .{}) catch |err| {
-                const old = self.flushing_mem.?;
-                old.deinit();
-                self.allocator.destroy(old);
-                self.flushing_mem = null;
-                self.done_cv.broadcast(io);
-                return err;
-            };
+        if (self.active_mem.load(.acquire).point_count.load(.acquire) == 0) {
+            return self.drainFlushLocked(io);
         }
-
-        // Wait until our specific submission (and any prior one we
-        // were already waiting for) has reached the target counter.
-        // Using a counter rather than "while flushing_mem != null"
-        // closes Q-REL-010: a concurrent caller's flush completing
-        // before ours can no longer cause us to return prematurely.
+        while (self.flushing_mem != null) try self.drainFlushLocked(io);
+        try self.rotateLocked(io);
+        // A counter rather than "while flushing_mem != null" (Q-REL-010): a
+        // later rotation must not keep this call waiting.
+        const target = self.flushes_completed + 1;
+        try self.scheduleFlushLocked(io);
         while (self.flushes_completed < target) {
+            if (self.flush_error) |err| return err;
             self.done_cv.waitUncancelable(io, &self.mu);
         }
     }
@@ -4752,7 +4743,7 @@ fn copyStore(from: std.Io.Dir, to: std.Io.Dir) !void {
     const io = std.testing.io;
     var it = from.iterate();
     while (try it.next(io)) |entry| {
-        try std.testing.expectEqual(std.Io.File.Kind.file, entry.kind);
+        if (entry.kind != .file) continue;
         try from.copyFile(entry.name, to, entry.name, io, .{});
     }
 }
@@ -4827,4 +4818,93 @@ test "Engine: a batch appended while a flush runs survives a crash" {
 
 test "Engine: a point appended while a flush runs survives a clean close" {
     try appendDuringFlush(4, 1, .close);
+}
+
+/// Put a directory where each of the next segments would be written, so that
+/// every flush fails, or take them away again.
+fn blockSegments(dir: std.Io.Dir, from: u64, blocked: bool) !void {
+    const io = std.testing.io;
+    var buf: [32]u8 = undefined;
+    for (from..from + 16) |id| {
+        const name = try std.fmt.bufPrint(&buf, "{d}.tsseg", .{id});
+        if (blocked) try dir.createDir(io, name, .default_dir) else try dir.deleteDir(io, name);
+    }
+}
+
+fn waitForBackgroundError(engine: *Engine) !void {
+    for (0..5000) |_| {
+        if (engine.lastBackgroundError() != null) return;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+fn countSeries(engine: *Engine) !usize {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var it = try engine.queryPoints(arena.allocator(), 1, 0, std.math.maxInt(i64));
+    var count: usize = 0;
+    while (it.next()) |_| count += 1;
+    return count;
+}
+
+test "Engine: a failed flush keeps its points readable and no later flush passes them" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var crashed = std.testing.tmpDir(.{});
+    defer crashed.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    const crash_dir = try crashed.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(crash_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+
+    {
+        var engine = try Engine.init(allocator, .{ .data_dir = data_dir, .max_memtable_points = 2 }, &pool);
+        defer engine.deinit();
+        const first = engine.man.next_segment_id;
+        try blockSegments(tmp.dir, first, true);
+        try engine.appendPoints(1, &.{ .{ .ts = 0, .value = 1 }, .{ .ts = 1, .value = 1 } });
+        try waitForBackgroundError(&engine);
+        try std.testing.expectEqual(@as(usize, 2), try countSeries(&engine));
+        try engine.appendPoints(1, &.{.{ .ts = 2, .value = 1 }});
+        try std.testing.expect(std.meta.isError(engine.flush()));
+        try std.testing.expectEqual(@as(usize, 3), try countSeries(&engine));
+
+        try blockSegments(tmp.dir, first, false);
+        try engine.flush();
+        try std.testing.expectEqual(@as(usize, 3), try countSeries(&engine));
+        try copyStore(tmp.dir, crashed.dir);
+    }
+    try expectExactly(crash_dir, &pool, 3);
+    try expectExactly(data_dir, &pool, 3);
+}
+
+test "Engine: appends are refused while a failed flush leaves no room, and close returns" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+
+    var first: u64 = undefined;
+    {
+        var engine = try Engine.init(allocator, .{ .data_dir = data_dir, .max_memtable_points = 2 }, &pool);
+        defer engine.deinit();
+        first = engine.man.next_segment_id;
+        try blockSegments(tmp.dir, first, true);
+        try engine.appendPoints(1, &.{ .{ .ts = 0, .value = 1 }, .{ .ts = 1, .value = 1 } });
+        try waitForBackgroundError(&engine);
+        try engine.appendPoints(1, &.{ .{ .ts = 2, .value = 1 }, .{ .ts = 3, .value = 1 } });
+        try std.testing.expect(std.meta.isError(engine.appendPoints(1, &.{.{ .ts = 4, .value = 1 }})));
+        try std.testing.expectEqual(@as(usize, 4), try countSeries(&engine));
+    }
+    try blockSegments(tmp.dir, first, false);
+    try expectExactly(data_dir, &pool, 4);
 }
