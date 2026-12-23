@@ -49,8 +49,9 @@ pub fn checkpoint(engine: *engine_mod.Engine) !void {
     try engine.sync();
 }
 
-/// Copy every persistent artefact to `dest_dir` while the engine's files are
-/// held still: appends and queries wait until the copy is done.
+/// Copy every persistent artefact to `dest_dir`. Compaction and retention are
+/// held off for the whole call; appends and queries wait only while the WAL,
+/// the manifest and the segments written since the start are copied.
 /// `dest_dir` is created if it does not exist; it must not already
 /// contain a `manifest.a` or `manifest.b` (we refuse to overwrite an
 /// existing data directory).
@@ -64,6 +65,10 @@ pub fn checkpoint(engine: *engine_mod.Engine) !void {
 /// Every copied file is fsync'd via the atomic-file path; the
 /// destination directory itself is fsync'd before return.
 pub fn snapshot(gpa: Allocator, engine: *engine_mod.Engine, dest_dir: []const u8) !void {
+    return snapshotPaced(gpa, engine, dest_dir, null);
+}
+
+fn snapshotPaced(gpa: Allocator, engine: *engine_mod.Engine, dest_dir: []const u8, after_segments: ?*const fn (*engine_mod.Engine) anyerror!void) !void {
     try checkpoint(engine);
 
     const io = Io.Threaded.global_single_threaded.io();
@@ -84,12 +89,27 @@ pub fn snapshot(gpa: Allocator, engine: *engine_mod.Engine, dest_dir: []const u8
         return error.PathAlreadyExists;
     }
 
-    try engine.pauseFiles();
-    defer engine.resumeFiles();
+    engine.holdSegments();
+    defer engine.releaseSegments();
+
+    // Segment files never change once listed, so most are copied while the
+    // engine is in use.
+    const ids = try engine.segmentIds(gpa);
+    defer gpa.free(ids);
+    for (ids) |id| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "{d}.tsseg", .{id});
+        try src.copyFile(name, dst, name, io, .{});
+    }
+    if (after_segments) |hook| try hook(engine);
+
+    try engine.pauseWrites();
+    defer engine.resumeWrites();
 
     var iter = src.iterate();
     while (try iter.next(io)) |entry| {
         if (entry.kind != .file) continue;
+        if (copiedSegment(entry.name, ids)) continue;
         // Copy the file. We allocate a NUL-terminated dupe so the
         // dest path can be reused after the loop body.
         const name = try gpa.dupe(u8, entry.name);
@@ -102,6 +122,12 @@ pub fn snapshot(gpa: Allocator, engine: *engine_mod.Engine, dest_dir: []const u8
     // pair before returning. We rely on those per-file durability
     // guarantees; std.Io.Dir does not expose a directory-handle
     // sync API in 0.16.
+}
+
+fn copiedSegment(name: []const u8, ids: []const u64) bool {
+    if (!std.mem.endsWith(u8, name, ".tsseg")) return false;
+    const id = std.fmt.parseInt(u64, name[0 .. name.len - ".tsseg".len], 10) catch return false;
+    return std.mem.indexOfScalar(u64, ids, id) != null;
 }
 
 /// Verify `src_dir` and copy its contents into `dest_dir`.
@@ -406,4 +432,51 @@ test "snapshot: a copy taken under load opens and holds every point appended bef
         while (it.next()) |point| : (expected += 1) try std.testing.expectEqual(expected, point.ts);
         try std.testing.expect(expected >= before);
     }
+}
+
+var zz_appended: std.atomic.Value(bool) = .init(false);
+var zz_appender: ?std.Thread = null;
+
+fn appendOne(engine: *engine_mod.Engine) void {
+    engine.appendPoints(1, &.{.{ .ts = 2, .value = 2 }}) catch return;
+    zz_appended.store(true, .release);
+}
+
+fn appendDuringCopy(engine: *engine_mod.Engine) anyerror!void {
+    zz_appender = try std.Thread.spawn(.{}, appendOne, .{engine});
+    for (0..2000) |_| {
+        if (zz_appended.load(.acquire)) return;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.AppendBlockedByCopy;
+}
+
+test "snapshot: appends go on while the segments are copied, and are in the copy" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const src_dir = try std.fmt.allocPrint(allocator, "{s}/src", .{root});
+    defer allocator.free(src_dir);
+    const dest = try std.fmt.allocPrint(allocator, "{s}/copy", .{root});
+    defer allocator.free(dest);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try engine_mod.Engine.init(allocator, .{ .data_dir = src_dir }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{.{ .ts = 1, .value = 1 }});
+    defer if (zz_appender) |t| t.join();
+
+    try snapshotPaced(allocator, &engine, dest, appendDuringCopy);
+
+    var copy = try engine_mod.Engine.init(allocator, .{ .data_dir = dest }, &pool);
+    defer copy.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var it = try copy.queryPoints(arena.allocator(), 1, 0, 100);
+    try std.testing.expectEqual(@as(i64, 1), it.next().?.ts);
+    try std.testing.expectEqual(@as(i64, 2), it.next().?.ts);
 }

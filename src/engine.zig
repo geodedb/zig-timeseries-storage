@@ -1782,34 +1782,71 @@ pub const Engine = struct {
         }
     }
 
-    /// Hold the files of `data_dir` still, for a copy: wait for flushes and
-    /// compaction to finish, then keep appends and every other call waiting
-    /// until `resumeFiles`. The caller must not use the engine in between.
+    /// Hold the files of `data_dir` still, for a copy: `holdSegments` and
+    /// `pauseWrites`. The caller must not use the engine until `resumeFiles`.
     pub fn pauseFiles(self: *Engine) !void {
-        const io = self.io;
-        self.retire.lockUncancelable(io);
-        self.mu.lockUncancelable(io);
-        while (self.files_held) self.done_cv.waitUncancelable(io, &self.mu);
-        self.files_held = true;
-        while (self.compaction_running or self.flush_workers_active > 0 or
-            (self.flushing_mem != null and self.flush_error == null))
-        {
-            self.done_cv.waitUncancelable(io, &self.mu);
-        }
-        self.compaction_running = true;
-        self.rotation.lockUncancelable(io);
-        errdefer self.resumeFiles();
-        try self.wal.sync();
+        self.holdSegments();
+        errdefer self.releaseSegments();
+        try self.pauseWrites();
     }
 
     pub fn resumeFiles(self: *Engine) void {
+        self.resumeWrites();
+        self.releaseSegments();
+    }
+
+    /// Keep compaction and retention from removing segment files, after
+    /// waiting for a running one. Appends, flushes and queries go on.
+    pub fn holdSegments(self: *Engine) void {
         const io = self.io;
-        self.rotation.unlock(io);
-        self.files_held = false;
+        self.retire.lockUncancelable(io);
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (self.compaction_running) self.done_cv.waitUncancelable(io, &self.mu);
+        self.compaction_running = true;
+    }
+
+    pub fn releaseSegments(self: *Engine) void {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
         self.compaction_running = false;
         self.done_cv.broadcast(io);
         self.mu.unlock(io);
         self.retire.unlock(io);
+    }
+
+    /// Wait for running flushes, then keep appends and every other call
+    /// waiting until `resumeWrites`, so that the WAL and the manifest stand
+    /// still.
+    pub fn pauseWrites(self: *Engine) !void {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
+        while (self.files_held) self.done_cv.waitUncancelable(io, &self.mu);
+        self.files_held = true;
+        while (self.flush_workers_active > 0 or (self.flushing_mem != null and self.flush_error == null)) {
+            self.done_cv.waitUncancelable(io, &self.mu);
+        }
+        self.rotation.lockUncancelable(io);
+        errdefer self.resumeWrites();
+        try self.wal.sync();
+    }
+
+    pub fn resumeWrites(self: *Engine) void {
+        const io = self.io;
+        self.rotation.unlock(io);
+        self.files_held = false;
+        self.done_cv.broadcast(io);
+        self.mu.unlock(io);
+    }
+
+    /// The ids of the segments the manifest lists now. Caller frees.
+    pub fn segmentIds(self: *Engine, allocator: Allocator) ![]u64 {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const ids = try allocator.alloc(u64, self.man.segments.items.len);
+        for (ids, self.man.segments.items) |*id, seg| id.* = seg.id;
+        return ids;
     }
 
     /// Swap in an empty memtable and put the full one in the flushing slot,

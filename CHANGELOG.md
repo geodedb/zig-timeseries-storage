@@ -43,8 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before it is compacted; a difference fails the query or the compaction with
   `error.CorruptData` and the file is kept.
 - `backup.snapshot` copied the files while appends, flushes, compaction and
-  retention went on, so a copy could miss points or fail to open. It now holds them
-  still while it copies; appends and queries wait that long.
+  retention went on, so a copy could miss points or fail to open. Compaction
+  and retention now wait for the copy; appends and queries wait only while the
+  WAL, the manifest and the newest segments are copied.
 - A flush that failed (no space, an fsync error, no memory) discarded its
   memtable, and the next flush took the checkpoint past it: the points were
   gone. `flush` also reported success. The memtable now stays readable and is
