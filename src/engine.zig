@@ -32,6 +32,17 @@ const kL0CompactionThreshold: usize = 4;
 /// with the per-series-index gap closed by P-ALGO-001).
 const kL1CompactionThreshold: usize = 8;
 
+/// Merges in a row that may fail to read a segment before it is set aside,
+/// and how many flushes pass before it is tried again.
+const kUnreadableLimit: u32 = 3;
+const kUnreadableRetry: u32 = 16;
+
+/// A segment compaction leaves out.
+pub const SetAside = struct {
+    segment_id: u64,
+    reason: enum { damaged, unreadable },
+};
+
 /// Compute the per-series ArrayList capacity hint for a fresh
 /// memtable, given the engine's `max_memtable_points` budget and the
 /// expected number of distinct series. The hint floors at 64 so
@@ -700,6 +711,8 @@ pub const StatsSnapshot = struct {
     /// torn tail) truncates the damage. A non-zero value means the WAL
     /// is not being reclaimed and should be investigated.
     wal_compactions_refused: u64 = 0,
+    /// Segments compaction has set aside, damaged or unreadable.
+    segments_set_aside: u64 = 0,
 };
 
 /// Internal, lock-free counter storage for `Engine`. Each field
@@ -731,6 +744,7 @@ pub const EngineCounters = struct {
     wal_records_dropped: std.atomic.Value(u64) = .init(0),
     segment_integrity_failures: std.atomic.Value(u64) = .init(0),
     wal_compactions_refused: std.atomic.Value(u64) = .init(0),
+    segments_set_aside: std.atomic.Value(u64) = .init(0),
 
     /// Snapshot every field into a plain-`u64` `StatsSnapshot`.
     /// Each load is `.acquire`; the resulting snapshot is internally
@@ -752,6 +766,7 @@ pub const EngineCounters = struct {
             .wal_records_dropped = self.wal_records_dropped.load(.acquire),
             .segment_integrity_failures = self.segment_integrity_failures.load(.acquire),
             .wal_compactions_refused = self.wal_compactions_refused.load(.acquire),
+            .segments_set_aside = self.segments_set_aside.load(.acquire),
         };
     }
 };
@@ -889,6 +904,8 @@ pub const Engine = struct {
     /// Segments a merge found damaged, guarded by `mu`. They keep their files
     /// and are left out of later merges until the engine is opened again.
     damaged_segments: std.ArrayList(u64) = .empty,
+    /// Segments the last merges could not read. Guarded by `mu`.
+    unreadable_segments: std.ArrayList(Unreadable) = .empty,
     /// (Vestigial) — superseded by per-call allocation under
     /// P-LOCK-005. The previous P-MEM-003 design reused a single
     /// engine-owned scratch buffer to avoid the per-call allocation,
@@ -1442,6 +1459,7 @@ pub const Engine = struct {
         self.wal.deinit();
         wal_dir.close(io);
         self.damaged_segments.deinit(self.allocator);
+        self.unreadable_segments.deinit(self.allocator);
         self.man.deinit();
         // P-LOCK-005: heap-allocated active memtable. Tear down the
         // value AND free the allocation. The flushing slot should
@@ -2159,6 +2177,7 @@ pub const Engine = struct {
         self.mu.lockUncancelable(io);
         var l0_count: usize = 0;
         var l1_count: usize = 0;
+        for (self.unreadable_segments.items) |*u| u.wait -|= 1;
         for (self.man.segments.items) |seg| {
             if (self.isDamagedLocked(seg.id)) continue;
             if (seg.level == 0) l0_count += 1 else if (seg.level == 1) l1_count += 1;
@@ -2434,7 +2453,46 @@ pub const Engine = struct {
     ///
     /// Caller MUST hold `self.mu`.
     fn isDamagedLocked(self: *const Engine, id: u64) bool {
-        return std.mem.indexOfScalar(u64, self.damaged_segments.items, id) != null;
+        if (std.mem.indexOfScalar(u64, self.damaged_segments.items, id) != null) return true;
+        for (self.unreadable_segments.items) |u| {
+            if (u.id == id) return u.wait > 0;
+        }
+        return false;
+    }
+
+    const Unreadable = struct { id: u64, failures: u32 = 0, wait: u32 = 0 };
+
+    /// Count a merge that could not read segment `id`, and set it aside once
+    /// that keeps happening. Caller holds `mu`.
+    fn noteUnreadableLocked(self: *Engine, id: u64, err: anyerror) !void {
+        const entry = for (self.unreadable_segments.items) |*u| {
+            if (u.id == id) break u;
+        } else blk: {
+            try self.unreadable_segments.append(self.allocator, .{ .id = id });
+            break :blk &self.unreadable_segments.items[self.unreadable_segments.items.len - 1];
+        };
+        entry.failures +|= 1;
+        if (entry.failures < kUnreadableLimit) return;
+        entry.wait = kUnreadableRetry;
+        if (entry.failures > kUnreadableLimit) return;
+        _ = self.counters.segments_set_aside.fetchAdd(1, .release);
+        log.warn("segment {d} cannot be read: {s}; compaction leaves it out and tries it again now and then", .{ id, @errorName(err) });
+    }
+
+    /// The segments compaction currently leaves out. Caller frees the slice.
+    pub fn segmentsSetAside(self: *Engine, allocator: Allocator) ![]SetAside {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var out: std.ArrayList(SetAside) = .empty;
+        errdefer out.deinit(allocator);
+        for (self.damaged_segments.items) |id| {
+            try out.append(allocator, .{ .segment_id = id, .reason = .damaged });
+        }
+        for (self.unreadable_segments.items) |u| {
+            if (u.failures >= kUnreadableLimit) try out.append(allocator, .{ .segment_id = u.id, .reason = .unreadable });
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     fn collectOverlappingInputsLocked(
@@ -2549,6 +2607,12 @@ pub const Engine = struct {
                 self.mu.lockUncancelable(io);
                 defer self.mu.unlock(io);
                 try self.damaged_segments.append(self.allocator, id);
+                _ = self.counters.segments_set_aside.fetchAdd(1, .release);
+            }
+            if (compactor.unreadable) |input| {
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                try self.noteUnreadableLocked(input_segs[input].id, err);
             }
             return err;
         };
@@ -2615,6 +2679,17 @@ pub const Engine = struct {
         // segments before unlinking. Refcount-safe: deferred close
         // for entries still borrowed by an in-flight query.
         for (input_segs) |seg| self.reader_cache.invalidate(io, seg.id);
+
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            var i = self.unreadable_segments.items.len;
+            while (i > 0) {
+                i -= 1;
+                const id = self.unreadable_segments.items[i].id;
+                if (std.mem.indexOfScalar(u64, remove_ids, id) != null) _ = self.unreadable_segments.swapRemove(i);
+            }
+        }
 
         for (paths.items) |p| {
             std.Io.Dir.cwd().deleteFile(io, p) catch |err| {
@@ -5063,4 +5138,81 @@ test "Engine: a segment file cut between blocks is neither read nor compacted" {
 
 test "Engine: a changed series id in an encrypted block header is neither read nor compacted" {
     try silentDamage([_]u8{0x42} ** 32, .series_id);
+}
+
+test "Engine: a segment that cannot be read is set aside and tried again" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+
+    try flushAt(&engine, 1, 1);
+    const unread = engine.man.segments.items[0].id;
+    var buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, "{d}.tsseg", .{unread});
+    const file = try tmp.dir.openFile(io, name, .{});
+    defer file.close(io);
+    try file.setPermissions(io, .fromMode(0));
+    if (tmp.dir.openFile(io, name, .{})) |readable| {
+        readable.close(io);
+        return error.SkipZigTest;
+    } else |_| {}
+    try flushAt(&engine, 2, 2);
+
+    for (0..3) |_| try std.testing.expectError(error.AccessDenied, engine.compactAll());
+    try engine.compactAll();
+    try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
+    const aside = try engine.segmentsSetAside(allocator);
+    defer allocator.free(aside);
+    try std.testing.expectEqual(@as(usize, 1), aside.len);
+    try std.testing.expectEqual(unread, aside[0].segment_id);
+    try std.testing.expectEqual(.unreadable, aside[0].reason);
+    try std.testing.expectEqual(@as(u64, 1), engine.stats().segments_set_aside);
+
+    try file.setPermissions(io, .fromMode(0o600));
+    for (0..40) |_| try flushAt(&engine, 3, 3);
+    try waitForCompactions(&engine, 1);
+    engine.mu.lockUncancelable(io);
+    defer engine.mu.unlock(io);
+    while (engine.compaction_running) engine.done_cv.waitUncancelable(io, &engine.mu);
+    for (engine.man.segments.items) |seg| try std.testing.expect(seg.id != unread);
+    try std.testing.expectEqual(@as(usize, 0), engine.unreadable_segments.items.len);
+}
+
+test "Engine: a segment that cannot be opened is set aside as damaged" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+
+    try flushAt(&engine, 1, 1);
+    const bad = engine.man.segments.items[0].id;
+    var buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, "{d}.tsseg", .{bad});
+    {
+        const file = try tmp.dir.openFile(io, name, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, "not a segment", 0);
+    }
+    try flushAt(&engine, 2, 2);
+    try std.testing.expectError(error.InvalidMagic, engine.compactAll());
+    try engine.compactAll();
+    try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
+    const aside = try engine.segmentsSetAside(allocator);
+    defer allocator.free(aside);
+    try std.testing.expectEqual(@as(usize, 1), aside.len);
+    try std.testing.expectEqual(bad, aside[0].segment_id);
+    try std.testing.expectEqual(.damaged, aside[0].reason);
 }

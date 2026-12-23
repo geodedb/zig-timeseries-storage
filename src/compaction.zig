@@ -148,6 +148,8 @@ pub const Compactor = struct {
     target_block_points: usize = DEFAULT_TARGET_BLOCK_POINTS,
     /// The input that made the last merge fail, when damage did.
     damaged: ?Damage = null,
+    /// The input that could not be read, when that was not damage.
+    unreadable: ?usize = null,
     /// The manifest's point count for each input, in order; 0 or absent when
     /// unknown.
     input_points: []const u64 = &.{},
@@ -182,6 +184,23 @@ pub const Compactor = struct {
             => false,
             else => true,
         };
+    }
+
+    /// Record which input `err` is about. Shortages of memory, space or
+    /// descriptors are about none.
+    fn blame(self: *Compactor, input: usize, series_id: ?types.SeriesId, err: anyerror) void {
+        if (isDamage(err)) {
+            self.damaged = .{ .input = input, .series_id = series_id };
+        } else switch (err) {
+            error.InputOutput,
+            error.AccessDenied,
+            error.PermissionDenied,
+            error.DeviceBusy,
+            error.FileBusy,
+            error.WouldBlock,
+            => self.unreadable = input,
+            else => {},
+        }
     }
 
     pub fn init(allocator: Allocator, pool: *thread_pool.ThreadPool) Compactor {
@@ -224,13 +243,13 @@ pub const Compactor = struct {
         for (input_paths, 0..) |path, i| {
             const in_enc: ?segment.EncryptionContext = if (encryption) |e| e.inputs[i] else null;
             const reader = segment.SegmentReader.initWithEncryption(self.allocator, path, in_enc) catch |err| {
-                if (isDamage(err)) self.damaged = .{ .input = i, .series_id = null };
+                self.blame(i, null, err);
                 return err;
             };
             try readers.append(self.allocator, reader);
             const points = if (i < self.input_points.len) self.input_points[i] else 0;
             readers.items[i].verify(self.allocator, points) catch |err| {
-                if (isDamage(err)) self.damaged = .{ .input = i, .series_id = null };
+                self.blame(i, null, err);
                 return err;
             };
         }
@@ -250,7 +269,7 @@ pub const Compactor = struct {
         for (readers.items, 0..) |*r, i| {
             var block_it = r.iterator();
             while (block_it.next() catch |err| {
-                if (isDamage(err)) self.damaged = .{ .input = i, .series_id = null };
+                self.blame(i, null, err);
                 return err;
             }) |blk| {
                 const gop = try series_blocks.getOrPut(blk.header.series_id);
@@ -377,7 +396,7 @@ pub const Compactor = struct {
 
         for (stream_iters.items) |si| {
             const err = si.failed orelse continue;
-            if (isDamage(err)) self.damaged = .{ .input = si.failed_input, .series_id = series_id };
+            self.blame(si.failed_input, series_id, err);
             return err;
         }
 

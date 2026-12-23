@@ -51,6 +51,7 @@ pub const migration = @import("migration.zig");
 pub const Engine = engine.Engine;
 /// Canonical engine configuration. See `engine.EngineConfig` for fields.
 pub const EngineConfig = engine.EngineConfig;
+pub const SetAside = engine.SetAside;
 /// Backwards-compatible alias for `EngineConfig`. New code should use `EngineConfig`.
 pub const Config = engine.EngineConfig;
 

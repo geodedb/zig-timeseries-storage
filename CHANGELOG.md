@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   above both the WAL and the manifest. In a store already in this state, the
   first open recovers the skipped records that are still in the WAL, those
   appended since its last flush. Points a later flush had passed are gone.
+- A segment that could not be read (permissions, an I/O error) made every
+  compaction fail for good. After three failures in a row it is now set aside,
+  tried again every 16 flushes, and listed by `segmentsSetAside` and counted
+  in `segments_set_aside`, as damaged segments are.
 - A segment file cut between two blocks, or one where a bit changed in the
   series id of an encrypted block, was read and compacted as if it were whole:
   points disappeared or moved to another series. Each segment is now checked
