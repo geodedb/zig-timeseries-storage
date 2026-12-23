@@ -4643,3 +4643,60 @@ test "Engine: a damaged segment keeps its files and does not stop other compacti
     try damagedSegment(null, false);
     try damagedSegment(null, true);
 }
+
+fn expectSeries(engine: *Engine, id: types.SeriesId) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var it = try engine.queryPoints(arena.allocator(), id, std.math.minInt(i64), std.math.maxInt(i64));
+    for ([_]i64{ 1000, 2000 }) |ts| {
+        const point = it.next().?;
+        try std.testing.expectEqual(ts, point.ts);
+        try std.testing.expectEqual(@as(i64, @intCast(id)), point.value);
+    }
+    try std.testing.expectEqual(@as(?types.Point, null), it.next());
+}
+
+test "Engine: encrypted series written by 0.2.27 are read, compacted and reopened" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+
+    // Segment 11 of the graph whose id is 05..05, key 07..07, holding the
+    // series 1, 2 and 3, as written by 0.2.27.
+    var bytes: [533]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, "545353454730303301000000000000000000000000000000e803000000000000d007000000000000020000000100000000000000010000000000000002000000000000000000000000000000010000000000000001000000000000001300000000000000bceaa0c340d89530b68e77ded7bcb3318a21f2422f1f6f1533cfb6502247b9173c1b0fa26873ca21a92f836b26a4f202000000000000000000000000000000e803000000000000d0070000000000000200000002000000000000000200000000000000040000000000000000000000000000000200000000000000020000000000000013000000000000007381efedf6f3adfdc4d45ead1b50684f395a61b940a8b720314e3c4c356c42ce50bd54d40e24c33069c2477188323403000000000000000000000000000000e803000000000000d00700000000000002000000030000000000000003000000000000000600000000000000000000000000000003000000000000000300000000000000130000000000000035d9fcade4313a2ced07b6366cab21051cd867e62d003836964a2e5087fcd35e65e2cf6f0e8463ced648e4e9cbec4d030000000100000000000000000000000000000008000000000000000100000002000000000000000000000000000000930000000000000001000000030000000000000000000000000000001e01000000000000010000007771dd85a9010000000000000a09094745534554");
+    const config: EngineConfig = .{ .data_dir = data_dir, .encryption_key = [_]u8{7} ** 32 };
+
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    // The store as 0.2.27 leaves it after that flush: the segment and a
+    // manifest that lists it.
+    {
+        const path = try segment.segmentPath(allocator, data_dir, 11);
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = &bytes });
+        var man = try manifest.Manifest.initWithEncryption(allocator, data_dir, config.encryption_key);
+        defer man.deinit();
+        man.ts_uuid = [_]u8{5} ** 16;
+        man.next_segment_id = 12;
+        try man.addSegment(.{ .id = 11, .min_ts = 1000, .max_ts = 2000, .level = 0, .point_count = 6 });
+        try man.save();
+    }
+    {
+        var engine = try Engine.init(allocator, config, &pool);
+        defer engine.deinit();
+        for (1..4) |id| try expectSeries(&engine, id);
+
+        try engine.appendPoints(4, &.{ .{ .ts = 1000, .value = 4 }, .{ .ts = 2000, .value = 4 } });
+        try engine.flush();
+        try engine.compactAll();
+        try std.testing.expectEqual(@as(usize, 1), engine.man.segments.items.len);
+        for (1..5) |id| try expectSeries(&engine, id);
+    }
+    var engine = try Engine.init(allocator, config, &pool);
+    defer engine.deinit();
+    for (1..5) |id| try expectSeries(&engine, id);
+}

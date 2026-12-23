@@ -906,6 +906,23 @@ pub const SegmentReader = struct {
         reader: *SegmentReader,
         offset: u64,
         block_index: u32 = 0,
+        /// Where `next` left off. A caller may move `offset` (to a footer
+        /// hit); the index a block was sealed under is then counted again.
+        end: u64 = SEGMENT_MAGIC.len,
+
+        /// How many blocks of an encrypted segment come before `target`.
+        fn indexAt(self: *const BlockIterator, target: u64) !u32 {
+            var at: u64 = SEGMENT_MAGIC.len;
+            var index: u32 = 0;
+            while (at < target) : (index += 1) {
+                var buf: [BlockHeader.encoded_size]u8 = undefined;
+                const read_len = try self.reader.file.readPositionalAll(self.reader.io_ctx, &buf, at);
+                if (read_len != BlockHeader.encoded_size) return error.UnexpectedEOF;
+                at += BlockHeader.encoded_size + ENCRYPTION_NONCE_SIZE + ENCRYPTION_TAG_SIZE + BlockHeader.deserialize(&buf).data_len;
+            }
+            if (at != target) return error.BlockCorrupted;
+            return index;
+        }
 
         pub fn next(self: *BlockIterator) !?Block {
             // P-ALGO-001 (partial): stop at `data_end_offset`, which
@@ -914,6 +931,8 @@ pub const SegmentReader = struct {
             // what prevents the iterator from trying to parse the
             // FOOTER_BODY bytes as a `BlockHeader`.
             if (self.offset >= self.reader.data_end_offset) return null;
+
+            if (self.reader.encrypted and self.offset != self.end) self.block_index = try self.indexAt(self.offset);
 
             var hdr_buf: [BlockHeader.encoded_size]u8 = undefined;
             const read_len = try self.reader.file.readPositionalAll(self.reader.io_ctx, &hdr_buf, self.offset);
@@ -928,6 +947,7 @@ pub const SegmentReader = struct {
             else
                 self.offset + BlockHeader.encoded_size;
             self.offset = data_offset + header.data_len;
+            self.end = self.offset;
             self.block_index += 1;
 
             return Block{
@@ -1802,4 +1822,28 @@ test "FIPS-0006: encrypted block path uses the seam (Aead decl reachable)" {
     // "Segment: encrypted round-trip" tests, which now exercise the seam-routed
     // AES-256-GCM seal/open. This asserts the seam symbol the routing depends on.
     try std.testing.expect(@hasDecl(crypto_backend, "Aead"));
+}
+
+// Three series written by timeseries-storage 0.2.27 in one encrypted segment.
+test "Segment: every series of an encrypted segment written by 0.2.27 is read by footer seek" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes: [533]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, "545353454730303301000000000000000000000000000000e803000000000000d007000000000000020000000100000000000000010000000000000002000000000000000000000000000000010000000000000001000000000000001300000000000000bceaa0c340d89530b68e77ded7bcb3318a21f2422f1f6f1533cfb6502247b9173c1b0fa26873ca21a92f836b26a4f202000000000000000000000000000000e803000000000000d0070000000000000200000002000000000000000200000000000000040000000000000000000000000000000200000000000000020000000000000013000000000000007381efedf6f3adfdc4d45ead1b50684f395a61b940a8b720314e3c4c356c42ce50bd54d40e24c33069c2477188323403000000000000000000000000000000e803000000000000d00700000000000002000000030000000000000003000000000000000600000000000000000000000000000003000000000000000300000000000000130000000000000035d9fcade4313a2ced07b6366cab21051cd867e62d003836964a2e5087fcd35e65e2cf6f0e8463ced648e4e9cbec4d030000000100000000000000000000000000000008000000000000000100000002000000000000000000000000000000930000000000000001000000030000000000000000000000000000001e01000000000000010000007771dd85a9010000000000000a09094745534554");
+    try tmp.dir.writeFile(io, .{ .sub_path = "e.tsseg", .data = &bytes });
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/e.tsseg", .{&tmp.sub_path});
+    var reader = try SegmentReader.initWithEncryption(a, path, .{ .key = [_]u8{7} ** 32, .graph_uuid = [_]u8{5} ** 16, .segment_id = 11 });
+    defer reader.deinit();
+    for (1..4) |id| {
+        var it = reader.iterator();
+        it.offset = reader.findSeries(id).?.offset;
+        const blk = (try it.next()).?;
+        const points = try blk.decodePoints(a);
+        defer a.free(points);
+        try std.testing.expectEqual(@as(usize, 2), points.len);
+        try std.testing.expectEqual(@as(i64, @intCast(id)), points[1].value);
+    }
 }

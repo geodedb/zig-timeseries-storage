@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segments go on compacting and ingest is not affected.
 - `error.DecryptionFailed` and `error.CorruptData` count as segment integrity
   failures.
+- In an encrypted segment holding several series, only the first one in the
+  file could be read through the footer index; the others answered
+  `error.DecryptionFailed`. No data was lost: such files, including those
+  written by 0.2.27, read correctly without being rewritten.
 
 ### Upgrading
 
