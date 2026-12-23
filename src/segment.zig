@@ -580,12 +580,13 @@ pub const SegmentWriter = struct {
             unreachable;
         };
 
-        // A point too far from the one before starts another block.
+        // A point too far from the one before, or one more than a block may
+        // hold, starts another block.
         var rest = points;
         while (rest.len > 0) {
             var held: usize = 0;
             encoder.reset();
-            while (held < rest.len and encoder.fits(rest[held].ts)) : (held += 1) {
+            while (held < @min(rest.len, limits.MAX_POINTS_PER_BLOCK_ABSOLUTE) and encoder.fits(rest[held].ts)) : (held += 1) {
                 try encoder.encodePoint(rest[held]);
             }
             try self.writeEncoded(series_id, encoder);
@@ -1969,4 +1970,33 @@ test "Segment: blocks written by 0.2.27 read back as written" {
     const second = try (try blocks.next()).?.decodePoints(a);
     defer a.free(second);
     try std.testing.expectEqualSlices(types.Point, &.{ .{ .ts = -5000, .value = std.math.maxInt(i64) }, .{ .ts = -4936, .value = std.math.minInt(i64) }, .{ .ts = -4872, .value = 0 } }, second);
+}
+
+test "Segment: a series longer than a block can hold is written in several" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/big.tsseg", .{&tmp.sub_path});
+    const points = try a.alloc(types.Point, limits.MAX_POINTS_PER_BLOCK_ABSOLUTE + 1);
+    defer a.free(points);
+    for (points, 0..) |*p, i| p.* = .{ .ts = @intCast(i), .value = 1 };
+    {
+        var w = try SegmentWriter.init(a, path);
+        defer w.deinit();
+        try w.writeBlock(1, points);
+        try w.sync();
+    }
+    var reader = try SegmentReader.init(a, path);
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(u32, 2), reader.findSeries(1).?.count);
+    var blocks = reader.iterator();
+    var seen: usize = 0;
+    while (try blocks.next()) |block| {
+        const got = try block.decodePoints(a);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(types.Point, points[seen..][0..got.len], got);
+        seen += got.len;
+    }
+    try std.testing.expectEqual(points.len, seen);
 }

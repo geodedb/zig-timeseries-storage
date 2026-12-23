@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a new block at such a point. **Blocks already written this way keep wrong
   timestamps, from that point to the end of the block.**
 - Timestamps near the limits of `i64` overflowed in the encoder.
+- A flush of more than 65,536 points of one series failed, which the default
+  memtable size allows. The series is now written as several blocks.
 
 ### Changed
 
