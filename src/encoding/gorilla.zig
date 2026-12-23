@@ -521,8 +521,9 @@ pub const GorillaDecoder = struct {
             }
         }
 
-        const delta = std.math.add(i64, self.prev_delta, delta_of_delta) catch return error.CorruptData;
-        const ts = std.math.add(i64, self.prev_ts, delta) catch return error.CorruptData;
+        // Wrapping, because 0.2.27 stored steps past the i64 limits that way.
+        const delta = self.prev_delta +% delta_of_delta;
+        const ts = self.prev_ts +% delta;
         self.prev_delta = delta;
         self.prev_ts = ts;
         return ts;
@@ -874,13 +875,19 @@ test "GorillaEncoder: a point too far from the one before is refused, not trunca
     try std.testing.expectEqual(@as(u32, 1), enc.stats.count);
 }
 
-test "GorillaDecoder: a delta that overflows and a narrower value envelope are corrupt" {
-    // Raw first point at maxInt(i64), then prefix 10 with a step of 1.
+test "GorillaDecoder: a delta past the i64 limits wraps, as 0.2.27 stored it" {
+    // Raw first point at maxInt(i64), then prefix 10 with a step of 2.
     var overflow = [_]u8{0} ** 18;
     std.mem.writeInt(u64, overflow[0..8], std.math.maxInt(i64), .big);
     overflow[16] = 0b1000_0001;
     var dec = GorillaDecoder.init(&overflow, 2);
-    try std.testing.expectError(error.CorruptData, dec.decodeAll(std.testing.allocator));
+    const points = try dec.decodeAll(std.testing.allocator);
+    defer std.testing.allocator.free(points);
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), points[0].ts);
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64) + 1), points[1].ts);
+}
+
+test "GorillaDecoder: a narrower value envelope is corrupt" {
     // dod 0, then `1 1`.
     var envelope = [_]u8{0} ** 20;
     envelope[16] = 0b0110_0000;

@@ -81,8 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Compaction treats a block whose decoded timestamps or count differ from its
   header as damaged and keeps the segment, so that a truncated block is not
   rewritten: its header is what still records the true range.
-- The decoder answers `error.CorruptData` for a code no encoder writes and for
-  a delta that overflows.
+- The decoder answers `error.CorruptData` for a code no encoder writes. Steps
+  past the `i64` limits still wrap, as 0.2.27 stored them.
 
 ### Upgrading
 
