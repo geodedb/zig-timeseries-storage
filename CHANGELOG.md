@@ -99,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrading
 
 - The on-disk format is unchanged: 0.2.27 opens a store written by this version.
+  It reads only the first series of an encrypted segment, whichever version
+  wrote it, so an encrypted store does not read back whole under 0.2.27.
   Going back to 0.2.27 brings the faults above back, and its compaction
   rewrites what it misreads. Copy the data directory before the first start.
 
