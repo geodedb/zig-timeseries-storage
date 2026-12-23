@@ -216,6 +216,9 @@ pub const MergeIterator = struct {
     allocator: Allocator,
     iters: std.ArrayListUnmanaged(PointIterator),
     heap: HeapType,
+    /// Points passed over so far for a newer write of their timestamp, so
+    /// that a caller can account for every point the sources hold.
+    superseded: u64 = 0,
 
     const HeapEntry = struct {
         point: types.Point,
@@ -301,6 +304,7 @@ pub const MergeIterator = struct {
             if (head.point.ts != result.point.ts) break;
             if (head.iter_index == result.iter_index and self.iters.items[head.iter_index].keep_all) break;
             result = self.pop() orelse break;
+            self.superseded += 1;
         }
         return result.point;
     }
@@ -507,6 +511,7 @@ test "MergeIterator: one point for a repeated timestamp, from the last-added ite
     try merger.addIterator(it_second.iterator());
 
     try std.testing.expectEqual(@as(?types.Point, .{ .ts = 100, .value = 2 }), merger.next());
+    try std.testing.expectEqual(@as(u64, 2), merger.superseded);
     try std.testing.expect(merger.next() == null);
 }
 

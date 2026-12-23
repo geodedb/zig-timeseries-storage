@@ -45,7 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Of two writes of one timestamp in a series, reads returned both until a
   compaction, which then kept the larger value. The newest write now wins in
   queries, flushes and compaction, also after a restart. `MergeIterator` returns
-  one point per timestamp, from the last-added iterator, and compaction no
+  one point per timestamp, from the last-added iterator, counts the others in
+  `superseded`, and compaction no
   longer lets an older segment's copy pass a newer one by taking a new id.
   Data already stored: between segments the order is known from level and id,
   except where an earlier compaction has merged them out of that order. Within
