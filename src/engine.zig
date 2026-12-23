@@ -4908,3 +4908,85 @@ test "Engine: appends are refused while a failed flush leaves no room, and close
     try blockSegments(tmp.dir, first, false);
     try expectExactly(data_dir, &pool, 4);
 }
+
+/// One session on the store: append `ts` to series 1 and close.
+fn appendSession(data_dir: []const u8, pool: *thread_pool.ThreadPool, ts: []const i64, flush_after: usize) !void {
+    var engine = try Engine.init(std.testing.allocator, .{ .data_dir = data_dir }, pool);
+    defer engine.deinit();
+    for (ts, 1..) |t, n| {
+        try engine.appendPoints(1, &.{.{ .ts = t, .value = 1 }});
+        if (n == flush_after) try engine.flush();
+    }
+    try waitForIdle(&engine);
+}
+
+fn waitForIdle(engine: *Engine) !void {
+    const io = std.testing.io;
+    for (0..5000) |_| {
+        {
+            engine.mu.lockUncancelable(io);
+            defer engine.mu.unlock(io);
+            if (engine.flush_workers_active == 0) return;
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+test "Engine: a point appended after a reopen and a flush survives the next reopen" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+
+    try appendSession(data_dir, &pool, &.{ 0, 1, 2 }, 0);
+    try appendSession(data_dir, &pool, &.{ 3, 4 }, 1);
+    try expectExactly(data_dir, &pool, 5);
+}
+
+test "Engine: a log emptied by a flush and left without its sidecar goes on above the checkpoint" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+
+    try appendSession(data_dir, &pool, &.{ 0, 1 }, 2);
+    // What a crash between the compaction and the sidecar write leaves.
+    try tmp.dir.deleteFile(io, "ts.wal.ckpt");
+    try appendSession(data_dir, &pool, &.{2}, 0);
+    try expectExactly(data_dir, &pool, 3);
+}
+
+test "Engine: a record numbered below the checkpoint by 0.2.27 is replayed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+
+    try appendSession(data_dir, &pool, &.{ 0, 1 }, 2);
+    {
+        var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+        defer engine.deinit();
+        // 0.2.27 numbered records after a reopen from the manifest
+        // checkpoint, below the position the log gave them.
+        var payload: [32]u8 = undefined;
+        Engine.encodeAppendPointsPayload(&payload, 1, &.{.{ .ts = 2, .value = 1 }});
+        var rec = wal_record.WalRecord{ .lsn = engine.man.last_checkpoint_lsn, .record_type = .append_points, .payload = &payload, .checksum = 0 };
+        var buf: [128]u8 = undefined;
+        const n = try rec.serializeInto(&buf);
+        try std.testing.expect(try engine.wal.inner.append(buf[0..n]) > engine.man.last_checkpoint_lsn);
+    }
+    try expectExactly(data_dir, &pool, 3);
+}

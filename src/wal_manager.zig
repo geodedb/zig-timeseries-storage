@@ -134,10 +134,19 @@ pub const WalManager = struct {
             .salvage_corrupt_records = config.salvage_corrupt_records,
         });
 
+        const last = inner.current_lsn;
+        if (last != 0 and last < start_lsn) {
+            std.log.scoped(.timeseries_storage).warn(
+                "ts.wal ends at LSN {d}, below the manifest checkpoint {d}: its sidecar was lost, and records up to the checkpoint are not replayed; copy the store before the next flush if points are missing",
+                .{ last, start_lsn },
+            );
+        }
+
         return WalManager{
             .allocator = allocator,
             .inner = inner,
-            .current_lsn = start_lsn,
+            // Above both: a log emptied without its sidecar numbers from 0.
+            .current_lsn = @max(start_lsn, last),
         };
     }
 
@@ -172,12 +181,12 @@ pub const WalManager = struct {
         if (needed <= STACK_BUF_SIZE) {
             var buf: [STACK_BUF_SIZE]u8 = undefined;
             const n = try record.serializeInto(&buf);
-            return try self.inner.append(buf[0..n]);
+            return try self.inner.appendWithLsn(record.lsn, buf[0..n]);
         } else {
             const buf = try self.allocator.alloc(u8, needed);
             defer self.allocator.free(buf);
             const n = try record.serializeInto(buf);
-            return try self.inner.append(buf[0..n]);
+            return try self.inner.appendWithLsn(record.lsn, buf[0..n]);
         }
     }
 
@@ -217,6 +226,8 @@ pub const WalManager = struct {
             all_records.deinit(allocator);
         }
 
+        // Entries are filtered by their position in the log, not by the
+        // LSN inside them, which 0.2.27 could number too low after a reopen.
         const iter_from = if (start_lsn > 0) start_lsn - 1 else 0;
         var iter = try self.inner.iterator(iter_from);
         defer iter.deinit();
@@ -227,11 +238,7 @@ pub const WalManager = struct {
 
             const result = WalRecord.deserialize(allocator, entry.payload) catch continue;
 
-            if (result.record.lsn >= start_lsn) {
-                try all_records.append(allocator, result.record);
-            } else {
-                result.record.deinit(allocator);
-            }
+            try all_records.append(allocator, result.record);
         }
 
         return all_records.toOwnedSlice(allocator);
@@ -263,9 +270,7 @@ pub const WalManager = struct {
             const result = WalRecord.deserialize(allocator, entry.payload) catch continue;
             defer result.record.deinit(allocator);
 
-            if (result.record.lsn >= start_lsn) {
-                try callback(ctx, &result.record);
-            }
+            try callback(ctx, &result.record);
         }
     }
 
@@ -308,9 +313,7 @@ pub const WalManager = struct {
                 return error.ChecksumMismatch;
             }
 
-            if (result.record.lsn >= start_lsn) {
-                try callback(ctx, &result.record);
-            }
+            try callback(ctx, &result.record);
         }
     }
 
@@ -336,7 +339,7 @@ pub const WalManager = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        return self.inner.currentLsn();
+        return self.current_lsn;
     }
 
     /// Returns a snapshot of the bytes appended since the last

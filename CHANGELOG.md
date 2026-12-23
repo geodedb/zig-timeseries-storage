@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file could be read through the footer index; the others answered
   `error.DecryptionFailed`. No data was lost: such files, including those
   written by 0.2.27, read correctly without being rewritten.
+- After a reopen with unflushed records, appends were numbered from the last
+  checkpoint instead of the end of the WAL. A flush in that session left later
+  records numbered below the checkpoint, and the next open skipped them.
+  Records are now replayed by their position in the WAL, and numbering goes on
+  above both the WAL and the manifest. In a store already in this state, the
+  first open recovers the skipped records that are still in the WAL, those
+  appended since its last flush. Points a later flush had passed are gone.
 - A flush that failed (no space, an fsync error, no memory) discarded its
   memtable, and the next flush took the checkpoint past it: the points were
   gone. `flush` also reported success. The memtable now stays readable and is
