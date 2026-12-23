@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its time range, no longer holds the rest back: the rest is compacted as
   usual. When nothing else is left, such segments are merged once at level 0,
   after a running flush, and not rewritten again.
+- Retention removed a segment although an older segment that overlaps it
+  stayed, which brought back the values it had replaced. It is now kept until
+  the older one expires too.
 - `backup.snapshot` copied the files while appends, flushes, compaction and
   retention went on, so a copy could miss points or fail to open. Compaction
   and retention now wait for the copy; appends and queries wait only while the

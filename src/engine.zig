@@ -2896,6 +2896,20 @@ pub const Engine = struct {
         }
     }
 
+    /// Whether a segment older than `newer`, not among `doomed`, shares part
+    /// of its time range. Caller holds `mu`.
+    fn overlapsOlderKeptLocked(self: *const Engine, newer: manifest.SegmentMeta, doomed: []const manifest.SegmentMeta) bool {
+        others: for (self.man.segments.items) |seg| {
+            if (!olderThan({}, seg, newer)) continue;
+            if (seg.max_ts < newer.min_ts or seg.min_ts > newer.max_ts) continue;
+            for (doomed) |d| {
+                if (d.id == seg.id) continue :others;
+            }
+            return true;
+        }
+        return false;
+    }
+
     /// Remove every segment whose `max_ts` is older than
     /// `now - config.retention_max_age_ms`. Returns the number of
     /// segments removed.
@@ -2903,7 +2917,8 @@ pub const Engine = struct {
     /// Semantics:
     ///
     /// - Whole-segment only. A segment is removed iff its ENTIRE
-    ///   timestamp range is older than the cutoff. Segments
+    ///   timestamp range is older than the cutoff and no older segment that
+    ///   stays overlaps it. Segments
     ///   straddling the cutoff (some points older, some newer) are
     ///   left in place; rewriting them would require a per-block
     ///   compaction pass that is out of scope for this entry point.
@@ -2943,11 +2958,21 @@ pub const Engine = struct {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
 
+            var doomed = std.ArrayList(manifest.SegmentMeta).empty;
+            defer doomed.deinit(self.allocator);
             for (self.man.segments.items) |seg| {
-                if (seg.max_ts < cutoff) {
-                    try doomed_ids.append(self.allocator, seg.id);
-                }
+                if (seg.max_ts < cutoff) try doomed.append(self.allocator, seg);
             }
+            // Removing a newer segment would bring back what it overwrote in
+            // an older one that stays.
+            var i: usize = 0;
+            while (i < doomed.items.len) {
+                if (self.overlapsOlderKeptLocked(doomed.items[i], doomed.items)) {
+                    _ = doomed.orderedRemove(i);
+                    i = 0;
+                } else i += 1;
+            }
+            for (doomed.items) |seg| try doomed_ids.append(self.allocator, seg.id);
 
             if (doomed_ids.items.len == 0) return 0;
         }
@@ -5973,4 +5998,29 @@ test "Engine: what overlaps a set-aside segment is merged once" {
         if (round == 0) merged = engine.man.segments.items[1].id;
     }
     try std.testing.expectEqual(merged, engine.man.segments.items[1].id);
+}
+
+test "Engine: retention keeps a segment while an older one it overlaps remains" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{
+        .data_dir = data_dir,
+        .retention_max_age_ms = 50,
+        .retention_now_override = 100,
+    }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{ .{ .ts = 5, .value = 111 }, .{ .ts = 90, .value = 1 } });
+    try engine.flush();
+    try engine.appendPoints(1, &.{.{ .ts = 5, .value = 222 }});
+    try engine.flush();
+    try std.testing.expectEqual(@as(u32, 0), try engine.pruneExpired());
+    try expectPoints(&engine, 1, &.{ .{ .ts = 5, .value = 222 }, .{ .ts = 90, .value = 1 } });
+    engine.config.retention_now_override = 1000;
+    try std.testing.expectEqual(@as(u32, 2), try engine.pruneExpired());
+    try expectPoints(&engine, 1, &.{});
 }
