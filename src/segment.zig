@@ -102,7 +102,8 @@ pub const SegmentError = error{
     BlockCorrupted,
     /// The timestamps decoded from a TSSEG002/TSSEG003 block contradict
     /// the min/max timestamp in its header: the version that wrote it
-    /// lost timestamp bits (see `gorilla.PayloadFormat.legacy`). The
+    /// lost timestamp bits (see `gorilla.PayloadFormat.legacy`) and they
+    /// cannot be restored (see `gorilla.repairLegacyTimestamps`). The
     /// file is as it was written; its values are intact.
     LegacyTimestampMismatch,
     /// Encrypted segment opened without a key, or AES-GCM tag check
@@ -1012,6 +1013,17 @@ pub const Block = struct {
     ///   * `error.LegacyTimestampMismatch` — see `decodePayload`.
     ///   * Gorilla decode errors propagate unchanged.
     pub fn decodePoints(self: Block, allocator: Allocator) ![]types.Point {
+        return self.decode(allocator, false);
+    }
+
+    /// Like `decodePoints`, but return the points as decoded where that
+    /// fails with `error.LegacyTimestampMismatch`: the values are right,
+    /// timestamps can be wrong and out of order.
+    pub fn decodePointsAsWritten(self: Block, allocator: Allocator) ![]types.Point {
+        return self.decode(allocator, true);
+    }
+
+    fn decode(self: Block, allocator: Allocator, as_written: bool) ![]types.Point {
         // CWE-770 cap.
         if (self.header.data_len > limits.MAX_BLOCK_DATA_LEN) return error.BlockTooLarge;
 
@@ -1025,12 +1037,12 @@ pub const Block = struct {
         if (self.header.stats.count > limits.MAX_POINTS_PER_BLOCK_ABSOLUTE) return error.BlockCorrupted;
 
         if (self.reader.encrypted) {
-            return self.decodeEncryptedPoints(allocator);
+            return self.decodeEncryptedPoints(allocator, as_written);
         }
-        return self.decodePlaintextPoints(allocator);
+        return self.decodePlaintextPoints(allocator, as_written);
     }
 
-    fn decodePlaintextPoints(self: Block, allocator: Allocator) ![]types.Point {
+    fn decodePlaintextPoints(self: Block, allocator: Allocator, as_written: bool) ![]types.Point {
         const data = try allocator.alloc(u8, self.header.data_len);
         defer allocator.free(data);
 
@@ -1048,19 +1060,20 @@ pub const Block = struct {
         const computed = hasher.final();
         if (computed != self.header.crc32c) return error.BlockCorrupted;
 
-        return self.decodePayload(data, allocator);
+        return self.decodePayload(data, allocator, as_written);
     }
 
     /// Decode a payload whose integrity check has passed, and compare
     /// the timestamps with the header, which always held the true
-    /// min/max. A mismatch is `error.LegacyTimestampMismatch` in the
-    /// legacy payload format and `error.BlockCorrupted` otherwise.
+    /// min/max. A mismatch is `error.BlockCorrupted`, or in the legacy
+    /// payload format, where no unique repair exists,
+    /// `error.LegacyTimestampMismatch`.
     ///
     /// The check cannot see losses that leave both extremes right (two
     /// lost carries that cancel out before the last point), nor a block
     /// that an earlier version already rewrote during compaction: that
     /// one has a header computed from the wrong timestamps.
-    fn decodePayload(self: Block, payload: []const u8, allocator: Allocator) ![]types.Point {
+    fn decodePayload(self: Block, payload: []const u8, allocator: Allocator, as_written: bool) ![]types.Point {
         const stats = self.header.stats;
         const format = self.reader.payload_format;
         var decoder = gorilla.GorillaDecoder.initFormat(payload, stats.count, format);
@@ -1074,14 +1087,15 @@ pub const Block = struct {
             min_ts = @min(min_ts, p.ts);
             max_ts = @max(max_ts, p.ts);
         }
-        if (min_ts != stats.min_ts or max_ts != stats.max_ts) return switch (format) {
-            .legacy => error.LegacyTimestampMismatch,
-            .wide => error.BlockCorrupted,
-        };
+        if (min_ts != stats.min_ts or max_ts != stats.max_ts) {
+            if (format == .wide) return error.BlockCorrupted;
+            const repaired = try gorilla.repairLegacyTimestamps(allocator, payload, points, stats.min_ts, stats.max_ts);
+            if (!repaired and !as_written) return error.LegacyTimestampMismatch;
+        }
         return points;
     }
 
-    fn decodeEncryptedPoints(self: Block, allocator: Allocator) ![]types.Point {
+    fn decodeEncryptedPoints(self: Block, allocator: Allocator, as_written: bool) ![]types.Point {
         const enc = self.reader.encryption.?;
 
         // v3 on-disk layout for this block (relative to header_offset):
@@ -1120,7 +1134,7 @@ pub const Block = struct {
             return error.DecryptionFailed;
         };
 
-        return self.decodePayload(plaintext, allocator);
+        return self.decodePayload(plaintext, allocator, as_written);
     }
 };
 

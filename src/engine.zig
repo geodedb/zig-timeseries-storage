@@ -617,6 +617,21 @@ pub const EngineConfig = struct {
     /// context lets reads and writes overlap on a real thread pool,
     /// which is what P-IO-004 calls for. Closes P-IO-004.
     io: ?std.Io = null,
+
+    /// Queries over blocks with unrepairable timestamps. A block is still
+    /// selected by the time range in its header, its points then by their
+    /// decoded timestamp. Compaction never merges such a block.
+    legacy_timestamps: LegacyTimestampPolicy = .fail,
+};
+
+/// What a query returns for a block written before TSSEG004 that lost
+/// timestamp bits and cannot be repaired.
+pub const LegacyTimestampPolicy = enum {
+    /// `error.LegacyTimestampMismatch`.
+    fail,
+    /// The points as decoded, sorted: right values, timestamps that can be
+    /// wrong. `StatsSnapshot.legacy_blocks_as_decoded` counts the blocks.
+    as_decoded,
 };
 
 /// Backwards-compatible alias. New code should use `EngineConfig`.
@@ -701,6 +716,9 @@ pub const StatsSnapshot = struct {
     /// torn tail) truncates the damage. A non-zero value means the WAL
     /// is not being reclaimed and should be investigated.
     wal_compactions_refused: u64 = 0,
+    /// Number of times a query returned a block under
+    /// `LegacyTimestampPolicy.as_decoded` that the default refuses.
+    legacy_blocks_as_decoded: u64 = 0,
 };
 
 /// Internal, lock-free counter storage for `Engine`. Each field
@@ -732,6 +750,7 @@ pub const EngineCounters = struct {
     wal_records_dropped: std.atomic.Value(u64) = .init(0),
     segment_integrity_failures: std.atomic.Value(u64) = .init(0),
     wal_compactions_refused: std.atomic.Value(u64) = .init(0),
+    legacy_blocks_as_decoded: std.atomic.Value(u64) = .init(0),
 
     /// Snapshot every field into a plain-`u64` `StatsSnapshot`.
     /// Each load is `.acquire`; the resulting snapshot is internally
@@ -753,6 +772,7 @@ pub const EngineCounters = struct {
             .wal_records_dropped = self.wal_records_dropped.load(.acquire),
             .segment_integrity_failures = self.segment_integrity_failures.load(.acquire),
             .wal_compactions_refused = self.wal_compactions_refused.load(.acquire),
+            .legacy_blocks_as_decoded = self.legacy_blocks_as_decoded.load(.acquire),
         };
     }
 };
@@ -861,6 +881,10 @@ pub const Engine = struct {
     /// fetches across this file. Closes P-IO-004.
     io: std.Io,
     compaction_running: bool = false,
+    /// Segments with a block that cannot be decoded. They stay in the
+    /// manifest and compaction leaves them out until the next open.
+    /// Guarded by `mu`.
+    unreadable_segments: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Source level the in-flight background compaction worker should
     /// compact (P-COMP-002). Set under `engine.mu` by
     /// `triggerCompaction` BEFORE submitting the worker; read by the
@@ -1463,6 +1487,7 @@ pub const Engine = struct {
         }
         self.append_payload_buf.deinit(self.allocator);
         self.series_watermarks.deinit(self.allocator);
+        self.unreadable_segments.deinit(self.allocator);
         self.reader_cache.deinit();
 
         // Release the engine lock BEFORE tearing down the threaded
@@ -2240,6 +2265,7 @@ pub const Engine = struct {
         var l0_count: usize = 0;
         var l1_count: usize = 0;
         for (self.man.segments.items) |seg| {
+            if (self.unreadable_segments.contains(seg.id)) continue;
             if (seg.level == 0) l0_count += 1 else if (seg.level == 1) l1_count += 1;
         }
         self.mu.unlock(io);
@@ -2314,7 +2340,24 @@ pub const Engine = struct {
             self.mu.unlock(io);
         }
 
-        try self.compactL0Forced();
+        try self.compactReadable(compactL0Forced);
+    }
+
+    /// Run `pass`, and again without each segment it finds unreadable.
+    /// Each of those is reported once as a background error.
+    fn compactReadable(self: *Engine, comptime pass: fn (*Engine) anyerror!void) anyerror!void {
+        const io = self.io;
+        while (true) {
+            const known = self.unreadable_segments.count();
+            pass(self) catch |err| {
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                if (self.unreadable_segments.count() == known) return err;
+                self.recordBackgroundErrorLocked(.compaction, err);
+                continue;
+            };
+            return;
+        }
     }
 
     /// Inner body of `compactAll`. Lifted from `compactL0` with the
@@ -2326,7 +2369,7 @@ pub const Engine = struct {
     /// L0 range is folded into the merge too — otherwise a flush
     /// containing an OoO point would produce an overlapping segment
     /// that compaction silently leaves on disk forever.
-    fn compactL0Forced(self: *Engine) !void {
+    fn compactL0Forced(self: *Engine) anyerror!void {
         const io = self.io;
 
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
@@ -2365,9 +2408,9 @@ pub const Engine = struct {
         self.mu.unlock(io);
 
         const result = switch (level) {
-            0 => self.compactL0(),
-            1 => self.compactL1(),
-            else => self.compactL0(), // defensive fall-through to L0
+            0 => self.compactReadable(compactL0),
+            1 => self.compactReadable(compactL1),
+            else => self.compactReadable(compactL0), // defensive fall-through to L0
         };
 
         self.mu.lockUncancelable(io);
@@ -2391,7 +2434,7 @@ pub const Engine = struct {
     /// a flush containing an OoO point would produce an
     /// overlapping segment that the engine would never reconcile,
     /// breaking the query-ordering contract.
-    fn compactL0(self: *Engine) !void {
+    fn compactL0(self: *Engine) anyerror!void {
         const io = self.io;
 
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
@@ -2404,7 +2447,7 @@ pub const Engine = struct {
             defer self.mu.unlock(io);
 
             for (self.man.segments.items) |seg| {
-                if (seg.level == 0) l0_count += 1;
+                if (seg.level == 0 and !self.unreadable_segments.contains(seg.id)) l0_count += 1;
             }
             if (l0_count < kL0CompactionThreshold) return;
 
@@ -2435,7 +2478,7 @@ pub const Engine = struct {
     /// set. Today no L2+ segments exist outside this path so the
     /// overlap fold is a no-op on the first pass; on subsequent
     /// passes it keeps the OoO reconciliation invariant intact.
-    fn compactL1(self: *Engine) !void {
+    fn compactL1(self: *Engine) anyerror!void {
         const io = self.io;
 
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
@@ -2448,7 +2491,7 @@ pub const Engine = struct {
             defer self.mu.unlock(io);
 
             for (self.man.segments.items) |seg| {
-                if (seg.level == 1) l1_count += 1;
+                if (seg.level == 1 and !self.unreadable_segments.contains(seg.id)) l1_count += 1;
             }
             if (l1_count < kL1CompactionThreshold) return;
 
@@ -2523,7 +2566,7 @@ pub const Engine = struct {
         var src_max: i64 = std.math.minInt(i64);
         var src_count: usize = 0;
         for (self.man.segments.items) |seg| {
-            if (seg.level == policy.source_level) {
+            if (seg.level == policy.source_level and !self.unreadable_segments.contains(seg.id)) {
                 try out.append(self.allocator, seg);
                 if (seg.min_ts < src_min) src_min = seg.min_ts;
                 if (seg.max_ts > src_max) src_max = seg.max_ts;
@@ -2542,7 +2585,7 @@ pub const Engine = struct {
         // no-op.
         if (src_count > 0) {
             for (self.man.segments.items) |seg| {
-                if (seg.level <= policy.source_level) continue;
+                if (seg.level <= policy.source_level or self.unreadable_segments.contains(seg.id)) continue;
                 const overlaps = !(seg.max_ts < src_min or seg.min_ts > src_max);
                 if (overlaps) try out.append(self.allocator, seg);
             }
@@ -2611,6 +2654,12 @@ pub const Engine = struct {
             // The inputs stay in the manifest. Nothing references the
             // partial output, and every later attempt gets a new id.
             std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+            if (compactor.unreadable_input) |i| {
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                try self.unreadable_segments.put(self.allocator, input_segs[i].id, {});
+                log.warn("segment {d} is left out of compaction ({s})", .{ input_segs[i].id, @errorName(err) });
+            }
             return err;
         };
 
@@ -2960,7 +3009,17 @@ pub const Engine = struct {
             if (block.header.stats.max_ts < start_ts) continue;
             if (block.header.stats.min_ts > end_ts) continue;
 
-            const pts = try block.decodePoints(arena);
+            const pts = block.decodePoints(arena) catch |err| pts: {
+                if (err != error.LegacyTimestampMismatch or self.config.legacy_timestamps == .fail) return err;
+                const raw = try block.decodePointsAsWritten(arena);
+                std.sort.pdq(types.Point, raw, {}, struct {
+                    fn lessThan(_: void, a: types.Point, b: types.Point) bool {
+                        return if (a.ts == b.ts) a.value < b.value else a.ts < b.ts;
+                    }
+                }.lessThan);
+                _ = self.counters.legacy_blocks_as_decoded.fetchAdd(1, .release);
+                break :pts raw;
+            };
             var filtered_pts = std.ArrayListUnmanaged(types.Point).empty;
             for (pts) |pt| {
                 if (pt.ts >= start_ts and pt.ts <= end_ts) {

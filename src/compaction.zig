@@ -130,6 +130,9 @@ pub const Compactor = struct {
     allocator: Allocator,
     pool: *thread_pool.ThreadPool,
     target_block_points: usize = DEFAULT_TARGET_BLOCK_POINTS,
+    /// Index of the input whose block could not be decoded, set when a
+    /// compaction fails for that reason. Repeating it fails again.
+    unreadable_input: ?usize = null,
 
     pub fn init(allocator: Allocator, pool: *thread_pool.ThreadPool) Compactor {
         return .{
@@ -313,7 +316,17 @@ pub const Compactor = struct {
         }
 
         for (stream_iters.items) |si| {
-            if (si.failed) |err| return err;
+            const err = si.failed orelse continue;
+            switch (err) {
+                error.LegacyTimestampMismatch,
+                error.BlockCorrupted,
+                error.BlockTooLarge,
+                error.EndOfStream,
+                error.DecryptionFailed,
+                => self.unreadable_input = si.blocks[0].file_index,
+                else => {},
+            }
+            return err;
         }
 
         // Flush the tail.
