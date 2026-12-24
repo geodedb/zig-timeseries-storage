@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - New segments use the magics TSSEG004 (plaintext) and TSSEG005 (encrypted) with a block encoding that represents every 64-bit timestamp. TSSEG002 and TSSEG003 segments stay readable; earlier versions refuse the new files. Blocks whose timestamps contradict their header return `LegacyTimestampMismatch` or `BlockCorrupted`, and compaction then keeps its inputs (SONNY-8466).
+- `flush` returns `FlushFailed` when a segment could not be written, and `appendPoints` returns it when no memtable has room left. The points stay readable and the flush can be retried (SONNY-8466).
+
+### Fixed
+
+- The WAL checkpoint of a flush covers exactly the points in its segment, also across restarts (SONNY-8466).
 
 ## [0.2.27] - 2026-12-21
 

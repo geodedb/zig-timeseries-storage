@@ -454,6 +454,7 @@ pub const SegmentWriter = struct {
             .read = false,
             .permissions = fs_perm.ownerOnlyMode(owner_only_file_mode),
         });
+        errdefer file.close(io);
 
         // Magic depends on whether the file is encrypted.
         if (encryption != null) {

@@ -242,6 +242,10 @@ pub const EngineError = wal_manager.WalError || segment.SegmentError || manifest
     PathTraversal,
     /// `appendPoints` was called with more than `limits.MAX_APPEND_BATCH_POINTS`.
     BatchTooLarge,
+    /// A memtable could not be written to a segment. It is kept in
+    /// memory and in the WAL. Returned by `flush`, and by `appendPoints`
+    /// when no memtable has room left.
+    FlushFailed,
     /// A segment file referenced by the manifest is missing on disk.
     SegmentFileMissing,
     /// A segment file is present but does not start with `SEGMENT_MAGIC`
@@ -817,7 +821,25 @@ pub const Engine = struct {
     /// worker. `null` between flushes. Guarded by `engine.mu`.
     /// Owned by the engine: the flush worker frees it after the
     /// segment commits and clears this slot to `null`.
+    ///
+    /// After a failed flush the memtable stays here, readable, with
+    /// `flush_failed` set, until a retry succeeds. While the slot is
+    /// taken nothing else can be flushed, so no later checkpoint can
+    /// pass its records.
     flushing_mem: ?*memtable.Memtable = null,
+    /// LSN of the last WAL record whose points are in `flushing_mem`,
+    /// taken at rotation. Guarded by `engine.mu`.
+    flushing_lsn: u64 = 0,
+    /// `flushing_mem` holds a memtable whose flush failed and no worker
+    /// is scheduled for it. Guarded by `engine.mu`.
+    flush_failed: bool = false,
+    /// Value of `flushes_completed` after the most recent failed flush.
+    last_failed_flush: u64 = 0,
+    /// Shared by an append from its WAL record until its memtable
+    /// insert, exclusive for a rotation: the records up to the LSN read
+    /// at rotation are exactly those in the rotated memtable. Taken after
+    /// `mu`; never take `mu` while holding it.
+    append_gate: std.Io.RwLock = .init,
     pool: *thread_pool.ThreadPool,
     /// Heap-allocated multi-threaded IO context owned by this engine
     /// when the caller did NOT supply one in `EngineConfig.io`. Heap-
@@ -1401,7 +1423,9 @@ pub const Engine = struct {
         // trigger) after that point. Waiting on
         // `flush_workers_active == 0` ensures the worker has fully
         // exited before we tear down `self.wal` / `self.man`.
-        while (self.flushing_mem != null or self.compaction_running or self.flush_workers_active > 0) {
+        // A memtable kept after a failed flush has no worker to wait for;
+        // its records are still in the WAL.
+        while ((self.flushing_mem != null and !self.flush_failed) or self.compaction_running or self.flush_workers_active > 0) {
             self.done_cv.waitUncancelable(io, &self.mu);
         }
 
@@ -1494,9 +1518,12 @@ pub const Engine = struct {
     /// - `error.OutOfMemory` if the payload buffer or memtable cannot grow.
     /// - WAL I/O errors (disk full, permissions, fsync failures) bubble
     ///   up unchanged.
-    /// - Thread-pool submission failure on a memtable rotation aborts
-    ///   the rotation and returns the underlying error; the memtable
-    ///   state is consistent.
+    /// - `error.FlushFailed` when the memtable is full and the previous
+    ///   one still cannot be flushed. Nothing was written; the call may be
+    ///   retried, and each call retries the flush.
+    /// - Thread-pool submission failure on a memtable rotation returns
+    ///   the underlying error; the points are kept and the flush is
+    ///   retried later.
     pub fn appendPoints(self: *Engine, series_id: types.SeriesId, points: []const types.Point) !void {
         if (points.len == 0) return;
         // CWE-770: cap attacker-influenced batch size before any
@@ -1543,45 +1570,23 @@ pub const Engine = struct {
         defer self.allocator.free(payload);
         encodeAppendPointsPayload(payload, series_id, points);
 
-        // WAL append: `WalManager` has its own internal mutex
-        // (ENT-006) so concurrent calls serialise inside the WAL
-        // layer without holding `engine.mu`.
-        var rec = wal_record.WalRecord{
-            .lsn = 0,
-            .record_type = .append_points,
-            .payload = payload,
-            .checksum = 0,
-        };
-        _ = try self.wal.appendRecord(&rec);
-
-        // P-IO-002: in per_call durability mode every append fsyncs
-        // before returning. In batch mode the background syncer
-        // covers durability on its own schedule.
-        if (self.config.durability_mode == .per_call) {
-            try self.wal.sync();
+        // Bounded memory: with a failed flush holding the flushing slot,
+        // a full memtable refuses the append before anything is written.
+        self.append_gate.lockSharedUncancelable(io);
+        while (self.active_mem.load(.acquire).shouldFlush()) {
+            self.append_gate.unlockShared(io);
+            {
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                try self.makeRoomLocked(io);
+            }
+            self.append_gate.lockSharedUncancelable(io);
         }
 
-        // P-LOCK-005: snapshot the active memtable pointer atomically
-        // and bracket the insert with the pending-writers barrier so
-        // a concurrent rotation that moves THIS pointer into
-        // `flushing_mem` cannot let the flush worker begin scanning
-        // until our insert has fully landed.
-        //
-        // Race analysis: rotation publishes a NEW pointer via the
-        // atomic store (under `engine.mu`); any writer that loaded
-        // the OLD pointer BEFORE that store has already bumped
-        // `pending_writers` on the OLD memtable. The flush worker
-        // calls `waitForQuiescence` on the OLD memtable AFTER the
-        // rotation publishes, so it will spin until our `endAppend`
-        // fires. After the rotation publishes, all new writers load
-        // the NEW pointer and never touch the OLD one. The OLD
-        // memtable is therefore quiesced from any further insert
-        // before the flush worker reads it.
-        const target_mem = self.active_mem.load(.acquire);
-        target_mem.beginAppend();
-        const insert_result = target_mem.insert(series_id, points);
-        target_mem.endAppend();
-        try insert_result;
+        {
+            defer self.append_gate.unlockShared(io);
+            try self.appendAndInsert(series_id, points, payload);
+        }
 
         // Re-enter `engine.mu` briefly to (a) potentially rotate the
         // memtable if it tripped the flush threshold and (b) bump
@@ -1602,6 +1607,41 @@ pub const Engine = struct {
         _ = self.counters.append_count.fetchAdd(1, .release);
         _ = self.counters.append_points.fetchAdd(@intCast(points.len), .release);
         _ = self.counters.append_total_ns.fetchAdd(nowMonotonicNs() - t_start, .release);
+    }
+
+    /// Write the WAL record and insert its points into the active
+    /// memtable. Caller MUST hold `append_gate` shared.
+    fn appendAndInsert(
+        self: *Engine,
+        series_id: types.SeriesId,
+        points: []const types.Point,
+        payload: []const u8,
+    ) !void {
+        // WAL append: `WalManager` has its own internal mutex
+        // (ENT-006) so concurrent calls serialise inside the WAL
+        // layer without holding `engine.mu`.
+        var rec = wal_record.WalRecord{
+            .lsn = 0,
+            .record_type = .append_points,
+            .payload = payload,
+            .checksum = 0,
+        };
+        _ = try self.wal.appendRecord(&rec);
+
+        // P-IO-002: in per_call durability mode every append fsyncs
+        // before returning. In batch mode the background syncer
+        // covers durability on its own schedule.
+        if (self.config.durability_mode == .per_call) {
+            try self.wal.sync();
+        }
+
+        // P-LOCK-005: the gate keeps rotation out from the WAL append to
+        // the insert. The pending-writers barrier stays as the flush
+        // worker's own check that the memtable is quiescent.
+        const target_mem = self.active_mem.load(.acquire);
+        target_mem.beginAppend();
+        defer target_mem.endAppend();
+        try target_mem.insert(series_id, points);
     }
 
     /// Strict-mode OoO check (GAP-0010). Verifies every point's
@@ -1693,53 +1733,90 @@ pub const Engine = struct {
     /// If the active memtable has tripped its flush threshold,
     /// rotate it into the flushing slot and submit a flush worker.
     /// Honours back-pressure: parks on `done_cv` when a previous
-    /// flush is still in flight. Must be called with `self.mu` held.
-    ///
-    /// P-LOCK-005: rotation moves the OLD `*Memtable` into
-    /// `flushing_mem` and publishes a NEW `*Memtable` into the
-    /// atomic `active_mem` slot. Writers that snapshotted the OLD
-    /// pointer pre-rotation finish their insert into the OLD
-    /// memtable; the flush worker calls `waitForQuiescence` on
-    /// `flushing_mem` before scanning it, so no in-flight insert is
-    /// lost.
+    /// flush is still in flight. When that flush failed, its retry is
+    /// submitted instead and the active memtable stays: the caller's
+    /// points are already accepted, `makeRoomLocked` refuses the next
+    /// ones. Must be called with `self.mu` held.
     fn maybeTriggerFlushLocked(self: *Engine, io: std.Io) !void {
-        const current = self.active_mem.load(.acquire);
-        while (current.shouldFlush() and self.flushing_mem != null) {
+        while (self.active_mem.load(.acquire).shouldFlush()) {
+            if (self.flushing_mem == null) return self.rotateLocked(io);
+            if (self.flush_failed) return self.submitFlushLocked(io);
             self.done_cv.waitUncancelable(io, &self.mu);
         }
-        const cur2 = self.active_mem.load(.acquire);
-        if (!cur2.shouldFlush()) return;
+    }
 
+    /// Return once the active memtable accepts points. Fails with
+    /// `error.FlushFailed` when that needs the retained memtable flushed
+    /// and a retry fails. Must be called with `self.mu` held.
+    fn makeRoomLocked(self: *Engine, io: std.Io) !void {
+        while (self.active_mem.load(.acquire).shouldFlush()) {
+            if (self.flushing_mem == null) {
+                try self.rotateLocked(io);
+            } else if (self.flush_failed) {
+                try self.retryFlushLocked(io);
+            } else {
+                self.done_cv.waitUncancelable(io, &self.mu);
+            }
+        }
+    }
+
+    /// Submit the flush of the retained memtable again and wait for it.
+    /// Must be called with `self.mu` held and `flush_failed` set.
+    fn retryFlushLocked(self: *Engine, io: std.Io) !void {
+        try self.submitFlushLocked(io);
+        try self.waitFlushLocked(io, self.flushes_completed + 1);
+    }
+
+    /// Wait until `flushes_completed` reaches `target`;
+    /// `error.FlushFailed` when that flush or a later one failed. Another
+    /// caller may already have submitted a retry, so `flush_failed` alone
+    /// does not tell. Must be called with `self.mu` held.
+    fn waitFlushLocked(self: *Engine, io: std.Io, target: u64) !void {
+        // Using a counter rather than "while flushing_mem != null"
+        // closes Q-REL-010: a concurrent caller's flush completing
+        // before ours can no longer cause us to return prematurely.
+        while (self.flushes_completed < target) {
+            self.done_cv.waitUncancelable(io, &self.mu);
+        }
+        if (self.last_failed_flush >= target) return error.FlushFailed;
+    }
+
+    /// Move the active memtable into the free flushing slot and submit
+    /// its flush. Must be called with `self.mu` held.
+    fn rotateLocked(self: *Engine, io: std.Io) !void {
         // ENT-002 / ENT-005 + P-LOCK-005: build a new pre-sized,
         // heap-allocated memtable BEFORE we touch state so a mid-
         // allocation OOM cannot leave the engine in a partially
         // rotated condition.
         const new_mem = try self.allocator.create(memtable.Memtable);
-        errdefer self.allocator.destroy(new_mem);
-        new_mem.* = try memtable.Memtable.initCapacity(
-            self.allocator,
-            self.config.max_memtable_points,
-            limits.DEFAULT_EXPECTED_SERIES,
-            computePointsPerSeriesHint(self.config.max_memtable_points, limits.DEFAULT_EXPECTED_SERIES),
-        );
-        errdefer new_mem.deinit();
+        {
+            errdefer self.allocator.destroy(new_mem);
+            new_mem.* = try memtable.Memtable.initCapacity(
+                self.allocator,
+                self.config.max_memtable_points,
+                limits.DEFAULT_EXPECTED_SERIES,
+                computePointsPerSeriesHint(self.config.max_memtable_points, limits.DEFAULT_EXPECTED_SERIES),
+            );
+        }
 
-        // Publish the swap. The previous active pointer is moved
-        // into `flushing_mem`; once `active_mem` reflects the new
-        // pointer, no NEW writer can observe the old one.
-        self.flushing_mem = cur2;
-        self.active_mem.store(new_mem, .release);
+        {
+            // No append is between its WAL record and its insert here.
+            self.append_gate.lockUncancelable(io);
+            defer self.append_gate.unlock(io);
+            self.flushing_lsn = self.wal.currentLsn();
+            self.flushing_mem = self.active_mem.load(.acquire);
+            self.active_mem.store(new_mem, .release);
+        }
+        try self.submitFlushLocked(io);
+    }
+
+    /// Submit a worker for `flushing_mem`. On failure the memtable stays
+    /// in the slot like after a failed flush. Must be called with
+    /// `self.mu` held.
+    fn submitFlushLocked(self: *Engine, io: std.Io) !void {
+        self.flush_failed = false;
         _ = self.pool.submit(flushWorker, self, .{}) catch |err| {
-            // Roll back: the new memtable is the survivor, the old
-            // memtable is freed. We do NOT reinstate the old as
-            // active because writers may have already observed the
-            // new pointer between the store above and the failure
-            // here — reverting would split insertions across two
-            // live memtables.
-            const old = self.flushing_mem.?;
-            old.deinit();
-            self.allocator.destroy(old);
-            self.flushing_mem = null;
+            self.flush_failed = true;
             self.done_cv.broadcast(io);
             return err;
         };
@@ -1762,16 +1839,15 @@ pub const Engine = struct {
         const t_start = nowMonotonicNs();
         self.flushInternal() catch |err| {
             self.mu.lockUncancelable(io);
-            if (self.flushing_mem) |fm| {
-                fm.deinit();
-                self.allocator.destroy(fm);
-            }
-            self.flushing_mem = null;
+            // Keep the memtable: its points stay readable, its records stay
+            // past the checkpoint, and the next flush retries it.
+            self.flush_failed = true;
             // A failed flush still counts as a completed scheduling
             // round so flush() callers are not stuck waiting forever
             // for a flush that errored out. Counter likewise bumps —
             // operators want to see failed flushes in the rate too.
             self.flushes_completed += 1;
+            self.last_failed_flush = self.flushes_completed;
             _ = self.counters.flush_count.fetchAdd(1, .release);
             _ = self.counters.flush_total_ns.fetchAdd(nowMonotonicNs() - t_start, .release);
             self.recordBackgroundErrorLocked(.flush, err);
@@ -1904,73 +1980,29 @@ pub const Engine = struct {
     /// but the engine serialises flushes one at a time — overlapping
     /// `flush()` callers will queue up behind one another.
     ///
-    /// Errors: thread-pool submission failure or any WAL/segment I/O
-    /// error bubbles up. On error the engine state is consistent and
-    /// the call may be retried.
+    /// Errors: `error.FlushFailed` when a segment or manifest could not
+    /// be written (`lastBackgroundError` has the cause), or the
+    /// thread-pool submission failure. The points stay readable and in the
+    /// WAL, and the call may be retried.
     pub fn flush(self: *Engine) !void {
         const io = self.io;
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
-        // Snapshot the current completion counter and decide what the
-        // target value must be before we can return. The target rises
-        // by one for every flush we submit OR are already waiting on.
-        //
-        // Three cases:
-        //  1. Active memtable has data AND no flush is in flight —
-        //     submit one, target = completed + 1.
-        //  2. Active memtable has data AND a flush is in flight —
-        //     wait for the in-flight one to drain the slot, then
-        //     submit ours. Target = completed + 2 (two flushes will
-        //     finish before we can return: theirs + ours).
-        //  3. Active memtable empty AND no flush in flight — no-op
-        //     return.
-        //  4. Active memtable empty AND a flush in flight — wait for
-        //     it. Target = completed + 1.
-        var target: u64 = self.flushes_completed;
-        if (self.flushing_mem != null) target += 1;
-
-        const current_active = self.active_mem.load(.acquire);
-        if (current_active.point_count.load(.acquire) > 0) {
-            // Wait for any in-flight flush to release the slot.
-            while (self.flushing_mem != null) {
+        // Release the slot first: wait for a flush in flight, retry one
+        // that failed. Then rotate whatever the active memtable holds and
+        // wait for exactly that flush.
+        while (self.flushing_mem != null) {
+            if (self.flush_failed) {
+                try self.retryFlushLocked(io);
+            } else {
                 self.done_cv.waitUncancelable(io, &self.mu);
             }
-            // ENT-002 / ENT-005 + P-LOCK-005: build the new
-            // heap-allocated memtable BEFORE the pointer swap so a
-            // mid-allocation OOM does not leave the engine in a
-            // half-rotated state.
-            const new_mem = try self.allocator.create(memtable.Memtable);
-            errdefer self.allocator.destroy(new_mem);
-            new_mem.* = try memtable.Memtable.initCapacity(
-                self.allocator,
-                self.config.max_memtable_points,
-                limits.DEFAULT_EXPECTED_SERIES,
-                computePointsPerSeriesHint(self.config.max_memtable_points, limits.DEFAULT_EXPECTED_SERIES),
-            );
-            errdefer new_mem.deinit();
-
-            const old_mem = self.active_mem.load(.acquire);
-            self.flushing_mem = old_mem;
-            self.active_mem.store(new_mem, .release);
-            target = self.flushes_completed + 1;
-            _ = self.pool.submit(flushWorker, self, .{}) catch |err| {
-                const old = self.flushing_mem.?;
-                old.deinit();
-                self.allocator.destroy(old);
-                self.flushing_mem = null;
-                self.done_cv.broadcast(io);
-                return err;
-            };
         }
-
-        // Wait until our specific submission (and any prior one we
-        // were already waiting for) has reached the target counter.
-        // Using a counter rather than "while flushing_mem != null"
-        // closes Q-REL-010: a concurrent caller's flush completing
-        // before ours can no longer cause us to return prematurely.
-        while (self.flushes_completed < target) {
-            self.done_cv.waitUncancelable(io, &self.mu);
+        if (self.active_mem.load(.acquire).point_count.load(.acquire) > 0) {
+            const target = self.flushes_completed + 1;
+            try self.rotateLocked(io);
+            try self.waitFlushLocked(io, target);
         }
     }
 
@@ -1988,6 +2020,9 @@ pub const Engine = struct {
             self.mu.unlock(io);
             return;
         };
+        // The checkpoint covers what this memtable holds, not what was
+        // appended since the rotation.
+        const checkpoint_lsn = self.flushing_lsn;
         self.mu.unlock(io);
 
         // P-LOCK-005 quiescence barrier: wait for any in-flight
@@ -2037,6 +2072,11 @@ pub const Engine = struct {
 
         const seg_name = try segment.segmentPath(self.allocator, self.config.data_dir, seg_id);
         defer self.allocator.free(seg_name);
+
+        // A retry writes a new file. Once the publish has started the
+        // manifest on disk may name this one, so it stays then.
+        var publishing = false;
+        errdefer if (!publishing) std.Io.Dir.cwd().deleteFile(io, seg_name) catch {};
 
         var writer = try segment.SegmentWriter.initWithEncryption(
             self.allocator,
@@ -2095,17 +2135,6 @@ pub const Engine = struct {
         // WAL past `last_checkpoint_lsn`; recovery starts from
         // `last_checkpoint_lsn + 1` and skips them, so no data is
         // lost. The next successful flush will reclaim the space.
-        //
-        // We snapshot the checkpoint LSN inside the lock so the
-        // unlock-side publish + truncate use exactly the value
-        // associated with this flush's segment -- concurrent appends
-        // past that point are intentionally preserved.
-        // Capture the WAL checkpoint LSN for this flush. We read it
-        // OUTSIDE engine.mu since wal.currentLsn is itself
-        // serialised by the WAL's internal mutex. Concurrent
-        // appends past this point are intentionally preserved past
-        // the checkpoint.
-        const checkpoint_lsn = self.wal.currentLsn();
 
         // Lock-free manifest publish. Holds `man.publish_mu`
         // internally to serialise against the compaction publish
@@ -2123,6 +2152,7 @@ pub const Engine = struct {
             .level = 0,
             .point_count = flushed_points,
         };
+        publishing = true;
         try self.man.writeSlotAndPublish(io, &self.mu, .{
             .add_segments = (&new_seg)[0..1],
             .new_checkpoint_lsn = checkpoint_lsn,

@@ -89,6 +89,10 @@ pub const ReplayFailure = struct {
 pub const WalManager = struct {
     allocator: Allocator,
     inner: wal_lib.WriteAheadLog,
+    /// LSN of the last record, the same number in the record and in the
+    /// log. Never below the manifest checkpoint: a log that lost its
+    /// sequence would otherwise restart under it, and recovery skips
+    /// everything up to the checkpoint.
     current_lsn: u64,
     /// Internal mutex serialising state-mutating ops (`appendRecord`,
     /// `sync`, `truncate`) and read accessors. By itself this changes
@@ -127,7 +131,7 @@ pub const WalManager = struct {
         // the record it stops at and fails closed (file untouched) on a
         // key-mode mismatch, a wrong key, or a corrupt record that valid
         // records follow; only a genuine torn tail is truncated.
-        const inner = try wal_lib.WriteAheadLog.init(allocator, wal_dir, WAL_FILE, .{
+        var inner = try wal_lib.WriteAheadLog.init(allocator, wal_dir, WAL_FILE, .{
             .encryption_key = config.encryption_key,
             .manual_sync = true,
             .checkpoint = true,
@@ -137,7 +141,7 @@ pub const WalManager = struct {
         return WalManager{
             .allocator = allocator,
             .inner = inner,
-            .current_lsn = start_lsn,
+            .current_lsn = @max(start_lsn, inner.currentLsn()),
         };
     }
 
@@ -164,21 +168,23 @@ pub const WalManager = struct {
     fn appendRecordLocked(self: *WalManager, record: *WalRecord) !u64 {
         // Before the write: a failed append may still have written bytes.
         self.unsynced = true;
-        self.current_lsn += 1;
-        record.lsn = self.current_lsn;
+        const lsn = self.current_lsn + 1;
+        record.lsn = lsn;
 
         const needed = record.serializedSize();
 
         if (needed <= STACK_BUF_SIZE) {
             var buf: [STACK_BUF_SIZE]u8 = undefined;
             const n = try record.serializeInto(&buf);
-            return try self.inner.append(buf[0..n]);
+            _ = try self.inner.appendWithLsn(lsn, buf[0..n]);
         } else {
             const buf = try self.allocator.alloc(u8, needed);
             defer self.allocator.free(buf);
             const n = try record.serializeInto(buf);
-            return try self.inner.append(buf[0..n]);
+            _ = try self.inner.appendWithLsn(lsn, buf[0..n]);
         }
+        self.current_lsn = lsn;
+        return lsn;
     }
 
     /// Force an fsync against the underlying WAL file. A no-op when
@@ -206,6 +212,8 @@ pub const WalManager = struct {
         return self.sync_count.load(.monotonic);
     }
 
+    /// Records from `start_lsn` on, by the LSN of the log entry. The copy
+    /// inside a record can be lower in logs written before v0.2.28.
     pub fn readFrom(self: *WalManager, start_lsn: u64, allocator: Allocator) ![]WalRecord {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
@@ -227,7 +235,7 @@ pub const WalManager = struct {
 
             const result = WalRecord.deserialize(allocator, entry.payload) catch continue;
 
-            if (result.record.lsn >= start_lsn) {
+            if (entry.lsn >= start_lsn) {
                 try all_records.append(allocator, result.record);
             } else {
                 result.record.deinit(allocator);
@@ -263,7 +271,7 @@ pub const WalManager = struct {
             const result = WalRecord.deserialize(allocator, entry.payload) catch continue;
             defer result.record.deinit(allocator);
 
-            if (result.record.lsn >= start_lsn) {
+            if (entry.lsn >= start_lsn) {
                 try callback(ctx, &result.record);
             }
         }
@@ -308,7 +316,7 @@ pub const WalManager = struct {
                 return error.ChecksumMismatch;
             }
 
-            if (result.record.lsn >= start_lsn) {
+            if (entry.lsn >= start_lsn) {
                 try callback(ctx, &result.record);
             }
         }
@@ -336,7 +344,7 @@ pub const WalManager = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        return self.inner.currentLsn();
+        return self.current_lsn;
     }
 
     /// Returns a snapshot of the bytes appended since the last
