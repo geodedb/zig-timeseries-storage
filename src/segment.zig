@@ -781,33 +781,23 @@ pub const SegmentReader = struct {
     ) !SegmentReader {
         const io = std.Io.Threaded.global_single_threaded.io();
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
 
         const file_size = try file.length(io);
-        if (file_size < SEGMENT_MAGIC.len) {
-            file.close(io);
-            return error.InvalidFile;
-        }
+        if (file_size < SEGMENT_MAGIC.len) return error.InvalidFile;
 
         var magic_buf: [8]u8 = undefined;
         const read_len = try file.readPositionalAll(io, &magic_buf, 0);
-        if (read_len != 8) {
-            file.close(io);
-            return error.InvalidMagic;
-        }
+        if (read_len != 8) return error.InvalidMagic;
 
-        const format = segmentFormat(&magic_buf) orelse {
-            file.close(io);
-            return error.InvalidMagic;
-        };
+        const format = segmentFormat(&magic_buf) orelse return error.InvalidMagic;
         if (!format.encrypted and encryption != null) {
             // The operator expects encryption; refuse a plaintext
             // segment to fail closed on the durability promise.
-            file.close(io);
             return error.UnexpectedPlaintextSegment;
         }
         if (format.encrypted and encryption == null) {
             // Can't decrypt without a key.
-            file.close(io);
             return error.DecryptionFailed;
         }
 
@@ -821,7 +811,10 @@ pub const SegmentReader = struct {
         var footer_opt: ?Footer = null;
         var data_end_offset: u64 = file_size;
         if (file_size >= SEGMENT_MAGIC.len + FOOTER_TAIL_SIZE) {
-            const probe = loadFooter(allocator, io, file, file_size) catch null;
+            const probe = loadFooter(allocator, io, file, file_size) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            };
             if (probe) |loaded| {
                 footer_opt = loaded.footer;
                 data_end_offset = loaded.footer_offset;

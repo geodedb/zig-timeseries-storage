@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The WAL checkpoint of a flush covers exactly the points in its segment, also across restarts (SONNY-8466).
+- Compaction and segment readers release everything they hold when an allocation fails (SONNY-8466).
 
 ## [0.2.27] - 2026-12-21
 

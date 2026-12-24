@@ -168,10 +168,10 @@ pub const Compactor = struct {
             readers.deinit(self.allocator);
         }
 
+        try readers.ensureTotalCapacity(self.allocator, input_paths.len);
         for (input_paths, 0..) |path, i| {
             const in_enc: ?segment.EncryptionContext = if (encryption) |e| e.inputs[i] else null;
-            const reader = try segment.SegmentReader.initWithEncryption(self.allocator, path, in_enc);
-            try readers.append(self.allocator, reader);
+            readers.appendAssumeCapacity(try segment.SegmentReader.initWithEncryption(self.allocator, path, in_enc));
         }
 
         // Map SeriesId -> list of BlockInfo. Each entry retains its
@@ -264,12 +264,13 @@ pub const Compactor = struct {
         var file_idx: usize = 0;
         while (file_idx <= max_file_idx) : (file_idx += 1) {
             const list = per_file.get(file_idx) orelse continue;
+            try stream_iters.ensureUnusedCapacity(self.allocator, 1);
             const si = try self.allocator.create(BlockStreamIterator);
             si.* = .{
                 .allocator = self.allocator,
                 .blocks = list.items,
             };
-            try stream_iters.append(self.allocator, si);
+            stream_iters.appendAssumeCapacity(si);
         }
 
         // ENT-001: K is known up-front here — one input stream per
@@ -496,4 +497,37 @@ test "Compactor: dedup collapses same-timestamp entries" {
     }
     // Two same-ts inputs must collapse to one output point.
     try std.testing.expectEqual(@as(usize, 1), total_points);
+}
+
+test "Compactor: no allocation failure leaks or goes unreported" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const path = try tmp_dir.dir.realPathFileAlloc(std.Io.Threaded.global_single_threaded.io(), ".", allocator);
+    defer allocator.free(path);
+
+    var paths: [2][]const u8 = undefined;
+    var made: usize = 0;
+    defer for (paths[0..made]) |p| allocator.free(p);
+    for (&paths, 1..) |*p, id| {
+        p.* = try segment.segmentPath(allocator, path, id);
+        made += 1;
+        var w = try segment.SegmentWriter.init(allocator, p.*);
+        defer w.deinit();
+        try w.writeBlock(10, &.{ .{ .ts = 1, .value = 10 }, .{ .ts = 5, .value = 50 } });
+        try w.writeBlock(20, &.{.{ .ts = 2, .value = 20 }});
+        try w.sync();
+    }
+    const out_path = try segment.segmentPath(allocator, path, 3);
+    defer allocator.free(out_path);
+
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    const Case = struct {
+        fn run(failing: Allocator, p: *thread_pool.ThreadPool, in: []const []const u8, out: []const u8) !void {
+            var compactor = Compactor.init(failing, p);
+            try std.testing.expectEqual(@as(u64, 3), try compactor.compactSegments(in, out));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Case.run, .{ &pool, @as([]const []const u8, &paths), @as([]const u8, out_path) });
 }

@@ -263,6 +263,7 @@ pub const MergeIterator = struct {
     /// against a real allocator rather than an arena.
     pub fn initCapacity(allocator: Allocator, hint: u32) !MergeIterator {
         var iters: std.ArrayListUnmanaged(PointIterator) = .empty;
+        errdefer iters.deinit(allocator);
         try iters.ensureTotalCapacity(allocator, hint);
         var heap = HeapType.empty;
         try heap.ensureTotalCapacity(allocator, hint);

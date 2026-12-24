@@ -2584,9 +2584,9 @@ pub const Engine = struct {
 
         var min_ts: i64 = std.math.maxInt(i64);
         var max_ts: i64 = std.math.minInt(i64);
+        try paths.ensureTotalCapacity(self.allocator, input_segs.len);
         for (input_segs) |seg| {
-            const p = try segment.segmentPath(self.allocator, self.config.data_dir, seg.id);
-            try paths.append(self.allocator, p);
+            paths.appendAssumeCapacity(try segment.segmentPath(self.allocator, self.config.data_dir, seg.id));
             if (seg.min_ts < min_ts) min_ts = seg.min_ts;
             if (seg.max_ts > max_ts) max_ts = seg.max_ts;
         }
@@ -2609,13 +2609,6 @@ pub const Engine = struct {
             std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
             return err;
         };
-
-        // Build the remove-id list for the publish delta. The
-        // compaction publish path swaps these out and adds the
-        // single new segment.
-        const remove_ids = try self.allocator.alloc(u64, input_segs.len);
-        defer self.allocator.free(remove_ids);
-        for (input_segs, 0..) |seg, i| remove_ids[i] = seg.id;
 
         // Output level rule (P-COMP-002 generalisation):
         //   * The caller supplies `target_level` based on which tier
@@ -2658,7 +2651,7 @@ pub const Engine = struct {
             .point_count = out_points,
         };
         try self.man.writeSlotAndPublish(io, &self.mu, .{
-            .remove_ids = remove_ids,
+            .remove_ids = in_seg_ids,
             .add_segments = (&new_seg)[0..1],
             .new_checkpoint_lsn = null,
         });

@@ -283,3 +283,29 @@ test "engine: close with a retained memtable leaves its points in the WAL" {
     defer eng.deinit();
     try expectTimestamps(&eng, 1, &.{1});
 }
+
+test "engine: compaction keeps every point when an allocation fails" {
+    var pool = try thread_pool.ThreadPool.init(testing.allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var fail_after: usize = 0;
+    while (true) : (fail_after += 1) {
+        var dir = try TestDir.init();
+        defer dir.deinit();
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+        var eng = try Engine.init(failing.allocator(), .{ .data_dir = dir.path }, &pool);
+        defer eng.deinit();
+        for (1..3) |ts| {
+            try append(&eng, @intCast(ts));
+            try eng.flush();
+        }
+        waitIdle(&eng);
+
+        failing.fail_index = failing.alloc_index + fail_after;
+        const result = eng.compactAll();
+        failing.fail_index = std.math.maxInt(usize);
+        if (result) |_| {} else |err| try testing.expectEqual(@as(anyerror, error.OutOfMemory), @as(anyerror, err));
+        try expectTimestamps(&eng, 1, &.{ 1, 2 });
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(fail_after > 10);
+}
