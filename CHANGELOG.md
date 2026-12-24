@@ -109,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   can then leave the block out), or a cut segment whose point count the
   manifest does not know. Follow-up: bind the header into the tag in a new
   segment format.
+- While a segment is set aside, segments that share part of its time range and
+  are newer are merged only once, at level 0. When every flush does, level 0
+  grows by one segment per two full flushes for as long as it stays set aside,
+  and smaller flushes are rewritten until a merged segment is larger than a
+  memtable.
 
 ### Changed
 

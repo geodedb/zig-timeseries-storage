@@ -841,11 +841,11 @@ pub const Engine = struct {
     /// The WAL LSN up to which `flushing_mem` and the segments hold every
     /// record. Read with `rotation` held, so it cannot drift from the swap.
     flushing_lsn: u64 = 0,
+    /// A flush has taken its segment id and not published it yet.
+    flush_id_pending: bool = false,
     /// Why the flush of `flushing_mem` failed, until it is retried. The
     /// memtable stays in the slot, so it is readable and nothing checkpoints
     /// past it. Guarded by `mu`; `flush_failed` mirrors it for appends.
-    /// A flush has taken its segment id and not published it yet.
-    flush_id_pending: bool = false,
     flush_error: ?anyerror = null,
     flush_failed: std.atomic.Value(bool) = .init(false),
     /// Set while `pauseFiles` waits and holds: no new rotation may start, or
@@ -2632,8 +2632,19 @@ pub const Engine = struct {
         // segment (forced path on an empty source tier), there's
         // nothing to overlap with, so the higher-level pass is a
         // no-op.
-        if (src_count > 0) {
-            for (self.man.segments.items) |seg| {
+        // What is held back must not widen that range.
+        _ = try self.keepNewestOnTopLocked(policy, out, std.math.maxInt(u8));
+        src_min = std.math.maxInt(i64);
+        src_max = std.math.minInt(i64);
+        for (out.items) |seg| {
+            src_min = @min(src_min, seg.min_ts);
+            src_max = @max(src_max, seg.max_ts);
+        }
+        if (src_count > 0 and out.items.len > 0) {
+            fold: for (self.man.segments.items) |seg| {
+                for (out.items) |o| {
+                    if (o.id == seg.id) continue :fold;
+                }
                 if (seg.level <= policy.source_level or self.isDamagedLocked(seg.id)) continue;
                 const overlaps = !(seg.max_ts < src_min or seg.min_ts > src_max);
                 if (overlaps) try out.append(self.allocator, seg);
@@ -5998,6 +6009,36 @@ test "Engine: what overlaps a set-aside segment is merged once" {
         if (round == 0) merged = engine.man.segments.items[1].id;
     }
     try std.testing.expectEqual(merged, engine.man.segments.items[1].id);
+}
+
+test "Engine: a segment held back does not widen what a compaction folds in" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(data_dir);
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
+    defer engine.deinit();
+    try engine.appendPoints(1, &.{ .{ .ts = 0, .value = 0 }, .{ .ts = 1000, .value = 0 } });
+    try engine.flush();
+    try engine.damaged_segments.append(allocator, engine.man.segments.items[0].id);
+    // One flush inside its range stays at level 0; the later ones merge.
+    for ([_]i64{ 500, 2000, 3000 }) |ts| {
+        try engine.appendPoints(1, &.{.{ .ts = ts, .value = 1 }});
+        try engine.flush();
+    }
+    try engine.compactAll();
+    const merged = for (engine.man.segments.items) |seg| {
+        if (seg.level == 1) break seg.id;
+    } else return error.NothingMerged;
+    try engine.appendPoints(1, &.{.{ .ts = 4000, .value = 1 }});
+    try engine.flush();
+    try engine.compactAll();
+    for (engine.man.segments.items) |seg| {
+        if (seg.id == merged) break;
+    } else return error.MergedSegmentRewritten;
 }
 
 test "Engine: retention keeps a segment while an older one it overlaps remains" {
