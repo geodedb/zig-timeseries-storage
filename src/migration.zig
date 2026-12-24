@@ -18,7 +18,8 @@
 //! The block body bytes are byte-identical between v1 and v2 — the
 //! only change is the addition of the trailing 4-byte CRC32C between
 //! the body and the data payload. This lets us copy each body
-//! verbatim, recompute the CRC32C, and stamp it before the data.
+//! verbatim, recompute the CRC32C, and stamp it before the data. The
+//! payload is not re-encoded, so the output keeps the TSSEG002 magic.
 //!
 //! ## Behaviour
 //!
@@ -323,20 +324,18 @@ pub fn migrateSegmentFooter(
         return .{ .already_indexed = false, .upgraded = false, .bytes_appended = 0, .series_count = 0 };
     }
 
-    // Magic check: accept both v2 (plaintext) and v3 (encrypted)
-    // segments. The footer is plaintext for both; we only need to
-    // know which block size to step by while iterating headers.
+    // Magic check: accept every readable segment. The footer is
+    // plaintext in all of them; we only need to know which block size
+    // to step by while iterating headers.
     var magic_buf: [8]u8 = undefined;
     const magic_read = try file.readPositionalAll(io, &magic_buf, 0);
     if (magic_read != 8) return error.UnexpectedEOF;
-    const is_v2 = std.mem.eql(u8, &magic_buf, &segment.SEGMENT_MAGIC);
-    const is_v3 = std.mem.eql(u8, &magic_buf, &segment.SEGMENT_MAGIC_V3);
-    if (!is_v2 and !is_v3) {
+    const format = segment.segmentFormat(&magic_buf) orelse {
         // Not a segment we know how to migrate. (v1 segments must be
         // upgraded first via `migrateSegment`; non-segment files are
         // already filtered by the `.tsseg` extension check.)
         return .{ .already_indexed = false, .upgraded = false, .bytes_appended = 0, .series_count = 0 };
-    }
+    };
 
     // 1) Already-indexed probe. Only meaningful if the file is long
     // enough to carry the 16-byte tail.
@@ -384,7 +383,7 @@ pub fn migrateSegmentFooter(
 
         // v2 block layout: header(92) + data_len bytes.
         // v3 block layout: header(92) + nonce(12) + tag(16) + data_len bytes (ciphertext).
-        const block_total: u64 = if (is_v3)
+        const block_total: u64 = if (format.encrypted)
             segment.BlockHeader.encoded_size + segment.ENCRYPTION_NONCE_SIZE +
                 segment.ENCRYPTION_TAG_SIZE + header.data_len
         else
@@ -501,12 +500,15 @@ pub fn migrateSegmentFooter(
 const gorilla = @import("encoding/gorilla.zig");
 
 /// Test helper — hand-craft a TSSEG001 segment file containing one
-/// block. We can't use `SegmentWriter` because the writer emits v2.
+/// block. We can't use `SegmentWriter`, and `payload` must hold
+/// `points` as an earlier version encoded them: v1 predates the
+/// payload format that `GorillaEncoder` writes now.
 fn writeV1Segment(
     allocator: Allocator,
     path: []const u8,
     series_id: types.SeriesId,
     points: []const types.Point,
+    data: []const u8,
 ) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const f = try std.Io.Dir.cwd().createFile(io, path, .{
@@ -520,8 +522,6 @@ fn writeV1Segment(
     var encoder = try gorilla.GorillaEncoder.initForPoints(allocator, points.len);
     defer encoder.deinit();
     for (points) |p| try encoder.encodePoint(p);
-    const data = try encoder.getCompressedData(allocator);
-    defer allocator.free(data);
 
     // Build the body using the same serializeBody path as v2 (the body
     // is byte-identical between formats).
@@ -558,7 +558,10 @@ test "migration: v1 -> v2 round-trip via SegmentReader" {
         .{ .ts = 300, .value = 3 },
         .{ .ts = 400, .value = 4 },
     };
-    try writeV1Segment(allocator, v1_path, 42, &pts);
+    // Written by the v0.2.27 encoder.
+    var payload: [43]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&payload, "00000000000000640000000000000001c648000000000000000d0000000000000000a00000000000000070");
+    try writeV1Segment(allocator, v1_path, 42, &pts, &payload);
 
     // Migrate.
     const block_count = try migrateSegment(allocator, v1_path, v2_path);

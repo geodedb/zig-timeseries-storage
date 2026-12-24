@@ -1224,7 +1224,7 @@ pub const Engine = struct {
     /// `error.SegmentFileMissing` if the file does not exist,
     /// `error.SegmentCorrupted` if the magic bytes are wrong or the
     /// file is too short to even hold one block header. Accepts
-    /// both v2 (plaintext) and v3 (encrypted) magics — distinguishing
+    /// every magic `segment.segmentFormat` knows — distinguishing
     /// between them is done by the reader on open, not by the
     /// integrity check.
     fn verifyOneSegment(io: std.Io, path: []const u8) !void {
@@ -1244,9 +1244,7 @@ pub const Engine = struct {
         var magic_buf: [segment.SEGMENT_MAGIC.len]u8 = undefined;
         const read_len = try file.readPositionalAll(io, &magic_buf, 0);
         if (read_len != segment.SEGMENT_MAGIC.len) return error.SegmentCorrupted;
-        const is_v2 = std.mem.eql(u8, &magic_buf, &segment.SEGMENT_MAGIC);
-        const is_v3 = std.mem.eql(u8, &magic_buf, &segment.SEGMENT_MAGIC_V3);
-        if (!is_v2 and !is_v3) return error.SegmentCorrupted;
+        if (segment.segmentFormat(&magic_buf) == null) return error.SegmentCorrupted;
     }
 
     /// Reject `data_dir` values that are empty or contain a `..`
@@ -1803,6 +1801,7 @@ pub const Engine = struct {
             error.SegmentFileMissing,
             error.SegmentCorrupted,
             error.BlockCorrupted,
+            error.LegacyTimestampMismatch,
             error.InvalidMagic,
             error.InvalidFile,
             => {
@@ -2574,7 +2573,12 @@ pub const Engine = struct {
         defer if (enc) |e| self.allocator.free(e.inputs);
 
         var compactor = compaction.Compactor.init(self.allocator, self.pool);
-        const out_points = try compactor.compactSegmentsWithEncryption(paths.items, out_path, enc);
+        const out_points = compactor.compactSegmentsWithEncryption(paths.items, out_path, enc) catch |err| {
+            // The inputs stay in the manifest. Nothing references the
+            // partial output, and every later attempt gets a new id.
+            std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+            return err;
+        };
 
         // Build the remove-id list for the publish delta. The
         // compaction publish path swaps these out and adds the

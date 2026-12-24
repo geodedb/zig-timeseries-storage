@@ -129,7 +129,7 @@ pub fn restore(gpa: Allocator, src_dir: []const u8, dest_dir: []const u8) !void 
         var magic_buf: [segment.SEGMENT_MAGIC.len]u8 = undefined;
         const n = try f.readPositionalAll(io, &magic_buf, 0);
         if (n != segment.SEGMENT_MAGIC.len) return error.InvalidBackupSource;
-        if (!std.mem.eql(u8, &magic_buf, &segment.SEGMENT_MAGIC)) {
+        if (segment.segmentFormat(&magic_buf) == null) {
             return error.InvalidBackupSource;
         }
     }

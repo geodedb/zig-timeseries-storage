@@ -35,6 +35,8 @@ const BlockStreamIterator = struct {
     block_idx: usize = 0,
     current_points: []types.Point = &[_]types.Point{},
     pos: usize = 0,
+    /// Set when a block could not be decoded and the stream ended early.
+    failed: ?anyerror = null,
 
     fn next(self: *BlockStreamIterator) ?types.Point {
         while (true) {
@@ -55,14 +57,12 @@ const BlockStreamIterator = struct {
 
             const blk = self.blocks[self.block_idx];
             self.block_idx += 1;
-            self.current_points = blk.block.decodePoints(self.allocator) catch {
-                // Decode failure on a single block is surfaced as
-                // end-of-stream for the iterator. We deliberately
-                // do NOT plumb errors through the PointIterator
-                // interface — the compactor's existing contract is
-                // best-effort merge; segments that fail to decode
-                // surface their failures via the verifySegments /
-                // CRC32C paths during read.
+            self.current_points = blk.block.decodePoints(self.allocator) catch |err| {
+                // The PointIterator interface cannot carry an error:
+                // end the stream here. `compactOneSeries` checks
+                // `failed` and aborts, because the engine deletes the
+                // input segments after a successful compaction.
+                self.failed = err;
                 return null;
             };
             self.pos = 0;
@@ -309,6 +309,10 @@ pub const Compactor = struct {
                 written += out_buf.items.len;
                 out_buf.clearRetainingCapacity();
             }
+        }
+
+        for (stream_iters.items) |si| {
+            if (si.failed) |err| return err;
         }
 
         // Flush the tail.

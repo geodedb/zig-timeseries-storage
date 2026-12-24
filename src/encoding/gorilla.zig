@@ -13,7 +13,22 @@ pub const BlockStats = struct {
     last_value: i64,
 };
 
-/// Gorilla compression context.
+/// Bitstream layout of a block payload. The payload does not identify
+/// itself: the segment magic (see `segment.segmentFormat`) selects it.
+pub const PayloadFormat = enum {
+    /// TSSEG001 to TSSEG003, read only. Its writer kept 32 bits of the
+    /// delta-of-delta and wrote +64, +256 and +2048 with the code of the
+    /// negative value, so a block can hold wrong timestamps.
+    legacy,
+    /// TSSEG004 and TSSEG005. Represents every i64 timestamp and value.
+    wide,
+};
+
+/// `prev_leading` before the first envelope of a `.wide` block. No XOR
+/// has 64 leading zeros, so the first change always writes an envelope.
+const NO_ENVELOPE: u8 = 64;
+
+/// Gorilla compression context. Writes `PayloadFormat.wide`.
 pub const GorillaEncoder = struct {
     bits: std.DynamicBitSet,
     bit_pos: usize,
@@ -75,7 +90,7 @@ pub const GorillaEncoder = struct {
             .prev_delta = 0,
             .prev_value = 0,
             .prev_xor = 0,
-            .prev_leading = 0,
+            .prev_leading = NO_ENVELOPE,
             .prev_trailing = 0,
         };
     }
@@ -140,7 +155,7 @@ pub const GorillaEncoder = struct {
         self.prev_delta = 0;
         self.prev_value = 0;
         self.prev_xor = 0;
-        self.prev_leading = 0;
+        self.prev_leading = NO_ENVELOPE;
         self.prev_trailing = 0;
     }
 
@@ -187,31 +202,37 @@ pub const GorillaEncoder = struct {
     ///
     /// Computes `delta_of_delta = (ts - prev_ts) - prev_delta` and
     /// stores it with a variable-length prefix code (Gorilla's
-    /// standard buckets — 1, 7, 9, 12, or 32 significant bits) so
+    /// standard buckets — 1, 7, 9, 12, 32, or 64 significant bits) so
     /// near-regular interval streams collapse to a single zero bit
     /// per point. Updates `prev_delta` and `prev_ts` on success.
+    ///
+    /// The arithmetic wraps on purpose, here and in the decoder: any
+    /// two i64 timestamps then round-trip, however far apart.
     fn encodeTimestamp(self: *GorillaEncoder, ts: i64) !void {
-        const delta = ts - self.prev_ts;
-        const delta_of_delta = delta - self.prev_delta;
+        const delta = ts -% self.prev_ts;
+        const delta_of_delta = delta -% self.prev_delta;
 
         if (delta_of_delta == 0) {
             try self.writeBit(0);
-        } else if (delta_of_delta >= -63 and delta_of_delta <= 64) {
+        } else if (delta_of_delta >= -64 and delta_of_delta <= 63) {
             try self.writeBits(2, 0b10);
             const v: u64 = @as(u64, @bitCast(@as(i64, delta_of_delta))) & 0x7F;
             try self.writeBits(7, v);
-        } else if (delta_of_delta >= -255 and delta_of_delta <= 256) {
+        } else if (delta_of_delta >= -256 and delta_of_delta <= 255) {
             try self.writeBits(3, 0b110);
             const v: u64 = @as(u64, @bitCast(@as(i64, delta_of_delta))) & 0x1FF;
             try self.writeBits(9, v);
-        } else if (delta_of_delta >= -2047 and delta_of_delta <= 2048) {
+        } else if (delta_of_delta >= -2048 and delta_of_delta <= 2047) {
             try self.writeBits(4, 0b1110);
             const v: u64 = @as(u64, @bitCast(@as(i64, delta_of_delta))) & 0xFFF;
             try self.writeBits(12, v);
-        } else {
-            try self.writeBits(4, 0b1111);
+        } else if (delta_of_delta >= std.math.minInt(i32) and delta_of_delta <= std.math.maxInt(i32)) {
+            try self.writeBits(5, 0b11110);
             const v: u64 = @as(u64, @bitCast(@as(i64, delta_of_delta))) & 0xFFFFFFFF;
             try self.writeBits(32, v);
+        } else {
+            try self.writeBits(5, 0b11111);
+            try self.writeBits(64, @bitCast(delta_of_delta));
         }
 
         self.prev_delta = delta;
@@ -224,7 +245,7 @@ pub const GorillaEncoder = struct {
     ///   * `0`            — value unchanged.
     ///   * `1 0 <bits>`   — XOR fits inside the previous
     ///     leading/trailing zero envelope (reuse).
-    ///   * `1 1 <leading:5> <bits_count:6> <bits>` — new envelope.
+    ///   * `1 1 <leading:6> <bits_count-1:6> <bits>` — new envelope.
     /// Updates `prev_value` and (on a new envelope) `prev_leading` /
     /// `prev_trailing`.
     fn encodeValue(self: *GorillaEncoder, value: i64) !void {
@@ -245,9 +266,9 @@ pub const GorillaEncoder = struct {
                 try self.writeBits(@intCast(significant_bits), shifted);
             } else {
                 try self.writeBit(1);
-                try self.writeBits(5, leading);
-                const significant_bits = 64 - leading - trailing;
-                try self.writeBits(6, significant_bits);
+                try self.writeBits(6, leading);
+                const significant_bits = 64 - @as(u8, leading) - trailing;
+                try self.writeBits(6, significant_bits - 1);
                 const shifted = xor >> @intCast(trailing);
                 try self.writeBits(@intCast(significant_bits), shifted);
 
@@ -377,8 +398,14 @@ pub const GorillaDecoder = struct {
     prev_trailing: u8,
     point_count: usize,
     num_points: u32,
+    format: PayloadFormat,
 
+    /// Decoder for what `GorillaEncoder` writes (`PayloadFormat.wide`).
     pub fn init(data: []const u8, num_points: u32) GorillaDecoder {
+        return initFormat(data, num_points, .wide);
+    }
+
+    pub fn initFormat(data: []const u8, num_points: u32, format: PayloadFormat) GorillaDecoder {
         return .{
             .data = data,
             .bit_pos = 0,
@@ -386,10 +413,11 @@ pub const GorillaDecoder = struct {
             .prev_ts = 0,
             .prev_delta = 0,
             .prev_value = 0,
-            .prev_leading = 0,
+            .prev_leading = if (format == .legacy) 0 else NO_ENVELOPE,
             .prev_trailing = 0,
             .point_count = 0,
             .num_points = num_points,
+            .format = format,
         };
     }
 
@@ -532,8 +560,11 @@ pub const GorillaDecoder = struct {
                         // Prefix 1110: 12-bit value.
                         const raw = try self.readBits(12);
                         delta_of_delta = signExtend(raw, 12);
+                    } else if (self.format == .wide and try self.readBit() == 1) {
+                        // Prefix 11111: 64-bit value.
+                        delta_of_delta = @bitCast(try self.readBits(64));
                     } else {
-                        // Prefix 1111: 32-bit value.
+                        // Prefix 11110 (legacy: 1111): 32-bit value.
                         const raw = try self.readBits(32);
                         delta_of_delta = signExtend(raw, 32);
                     }
@@ -541,8 +572,8 @@ pub const GorillaDecoder = struct {
             }
         }
 
-        const delta = self.prev_delta + delta_of_delta;
-        const ts = self.prev_ts + delta;
+        const delta = self.prev_delta +% delta_of_delta;
+        const ts = self.prev_ts +% delta;
         self.prev_delta = delta;
         self.prev_ts = ts;
         return ts;
@@ -563,12 +594,16 @@ pub const GorillaDecoder = struct {
             if (xor_type == 0) {
                 // Reuse previous leading/trailing: read significant bits.
                 const significant_bits = 64 - @as(u8, self.prev_leading) - @as(u8, self.prev_trailing);
+                // Reuse before any envelope was written.
+                if (significant_bits == 0) return error.BlockCorrupted;
                 const shifted = try self.readBits(significant_bits);
                 xor = shifted << @intCast(self.prev_trailing);
             } else {
                 // New leading/trailing.
-                const leading: u8 = @intCast(try self.readBits(5));
-                const significant_bits: u8 = @intCast(try self.readBits(6));
+                const leading: u8 = @intCast(try self.readBits(if (self.format == .legacy) 5 else 6));
+                var significant_bits: u8 = @intCast(try self.readBits(6));
+                if (self.format == .wide) significant_bits += 1;
+                if (significant_bits == 0 or leading + significant_bits > 64) return error.BlockCorrupted;
                 const trailing: u8 = 64 - leading - significant_bits;
                 const shifted = try self.readBits(significant_bits);
                 xor = shifted << @intCast(trailing);

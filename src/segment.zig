@@ -38,11 +38,44 @@ pub const ENCRYPTION_TAG_SIZE: usize = Aes256Gcm.tag_length; // 16
 /// block_index(u32 LE)`. The GCM authentication tag replaces the
 /// CRC32C field; integrity is enforced cryptographically.
 ///
+/// `TSSEG004` (plaintext) and `TSSEG005` (encrypted) are laid out like
+/// `TSSEG002` and `TSSEG003`; only the block payload differs
+/// (`gorilla.PayloadFormat.wide` instead of `.legacy`). All new segments
+/// use them. Segments are never appended to, so one file has one payload
+/// format, and versions that only know the legacy payload refuse the file
+/// instead of misreading it. `TSSEG005` replaces "seg" by "sg5" in the
+/// AAD, so an encrypted block cannot be relabelled to the other format.
+///
 /// `TSSEG001` (legacy) had no per-block checksum. `SegmentReader`
 /// rejects v1 files with `error.InvalidMagic`. See
 /// `migration.migrateSegment` for v1 -> v2 upgrade (GAP-0009).
 pub const SEGMENT_MAGIC: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '2' };
 pub const SEGMENT_MAGIC_V3: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '3' };
+pub const SEGMENT_MAGIC_V4: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '4' };
+pub const SEGMENT_MAGIC_V5: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '5' };
+
+/// What the magic of a readable segment file says about its blocks.
+pub const SegmentFormat = struct {
+    encrypted: bool,
+    payload: gorilla.PayloadFormat,
+};
+
+/// Returns null for a magic this version cannot read, TSSEG001 included.
+pub fn segmentFormat(magic: *const [8]u8) ?SegmentFormat {
+    if (std.mem.eql(u8, magic, &SEGMENT_MAGIC)) return .{ .encrypted = false, .payload = .legacy };
+    if (std.mem.eql(u8, magic, &SEGMENT_MAGIC_V3)) return .{ .encrypted = true, .payload = .legacy };
+    if (std.mem.eql(u8, magic, &SEGMENT_MAGIC_V4)) return .{ .encrypted = false, .payload = .wide };
+    if (std.mem.eql(u8, magic, &SEGMENT_MAGIC_V5)) return .{ .encrypted = true, .payload = .wide };
+    return null;
+}
+
+/// File-type part of the block AAD.
+fn aadTag(payload: gorilla.PayloadFormat) *const [3]u8 {
+    return switch (payload) {
+        .legacy => "seg",
+        .wide => "sg5",
+    };
+}
 
 /// Errors specific to segment file integrity. Functions that touch
 /// the segment files may ALSO return allocator or file-system errors
@@ -53,7 +86,7 @@ pub const SEGMENT_MAGIC_V3: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '3' };
 pub const SegmentError = error{
     /// File is shorter than the magic header.
     InvalidFile,
-    /// First 8 bytes of the segment do not match `SEGMENT_MAGIC`.
+    /// First 8 bytes of the segment are not a magic `segmentFormat` knows.
     InvalidMagic,
     /// `Block.decodePoints` rejected `data_len` for exceeding
     /// `limits.MAX_BLOCK_DATA_LEN`.
@@ -67,6 +100,11 @@ pub const SegmentError = error{
     /// computed over header(excluding crc) + payload. Indicates
     /// on-disk corruption or out-of-band tampering. Closes SEC-004.
     BlockCorrupted,
+    /// The timestamps decoded from a TSSEG002/TSSEG003 block contradict
+    /// the min/max timestamp in its header: the version that wrote it
+    /// lost timestamp bits (see `gorilla.PayloadFormat.legacy`). The
+    /// file is as it was written; its values are intact.
+    LegacyTimestampMismatch,
     /// Encrypted segment opened without a key, or AES-GCM tag check
     /// failed (wrong key or tampering). Closes GAP-0001.
     DecryptionFailed,
@@ -419,9 +457,9 @@ pub const SegmentWriter = struct {
 
         // Magic depends on whether the file is encrypted.
         if (encryption != null) {
-            try file.writeStreamingAll(io, &SEGMENT_MAGIC_V3);
+            try file.writeStreamingAll(io, &SEGMENT_MAGIC_V5);
         } else {
-            try file.writeStreamingAll(io, &SEGMENT_MAGIC);
+            try file.writeStreamingAll(io, &SEGMENT_MAGIC_V4);
         }
 
         return SegmentWriter{
@@ -429,7 +467,7 @@ pub const SegmentWriter = struct {
             .io_ctx = io,
             .allocator = allocator,
             .encryption = encryption,
-            // Magic length is 8 for both v2 and v3.
+            // Every magic is 8 bytes long.
             .current_offset = SEGMENT_MAGIC.len,
         };
     }
@@ -654,10 +692,10 @@ pub const SegmentWriter = struct {
         var nonce: [ENCRYPTION_NONCE_SIZE]u8 = undefined;
         crypto_backend.Csprng.bytes(&nonce) catch return error.EncryptionFailed;
 
-        // Build the AAD: graph_uuid(16) || "seg"(3) || segment_id(u64 LE) || block_index(u32 LE)
+        // Build the AAD: graph_uuid(16) || "sg5"(3) || segment_id(u64 LE) || block_index(u32 LE)
         var aad: [16 + 3 + 8 + 4]u8 = undefined;
         @memcpy(aad[0..16], &enc.graph_uuid);
-        @memcpy(aad[16..19], "seg");
+        @memcpy(aad[16..19], aadTag(.wide));
         std.mem.writeInt(u64, aad[19..27], enc.segment_id, .little);
         std.mem.writeInt(u32, aad[27..31], self.block_index, .little);
 
@@ -714,6 +752,7 @@ pub const SegmentReader = struct {
     /// rather than parsing the footer body as a `BlockHeader`.
     data_end_offset: u64,
     encrypted: bool = false,
+    payload_format: gorilla.PayloadFormat,
     encryption: ?EncryptionContext = null,
     /// Optional per-segment footer index (P-ALGO-001 partial). `null`
     /// when the segment was written without one OR when the footer
@@ -728,10 +767,10 @@ pub const SegmentReader = struct {
     /// Open a segment with optional encryption context.
     ///
     /// Behaviour matrix:
-    ///   * v2 file + no key  → plaintext open, success.
-    ///   * v3 file + correct key → encrypted open, success.
-    ///   * v2 file + key → error.UnexpectedPlaintextSegment.
-    ///   * v3 file + no key → error.DecryptionFailed (the decode
+    ///   * v2/v4 file + no key  → plaintext open, success.
+    ///   * v3/v5 file + correct key → encrypted open, success.
+    ///   * v2/v4 file + key → error.UnexpectedPlaintextSegment.
+    ///   * v3/v5 file + no key → error.DecryptionFailed (the decode
     ///     path also returns this when the tag check fails).
     ///   * any other magic → error.InvalidMagic.
     pub fn initWithEncryption(
@@ -755,20 +794,17 @@ pub const SegmentReader = struct {
             return error.InvalidMagic;
         }
 
-        const is_v2 = std.mem.eql(u8, &magic_buf, &SEGMENT_MAGIC);
-        const is_v3 = std.mem.eql(u8, &magic_buf, &SEGMENT_MAGIC_V3);
-
-        if (!is_v2 and !is_v3) {
+        const format = segmentFormat(&magic_buf) orelse {
             file.close(io);
             return error.InvalidMagic;
-        }
-        if (is_v2 and encryption != null) {
+        };
+        if (!format.encrypted and encryption != null) {
             // The operator expects encryption; refuse a plaintext
             // segment to fail closed on the durability promise.
             file.close(io);
             return error.UnexpectedPlaintextSegment;
         }
-        if (is_v3 and encryption == null) {
+        if (format.encrypted and encryption == null) {
             // Can't decrypt without a key.
             file.close(io);
             return error.DecryptionFailed;
@@ -797,7 +833,8 @@ pub const SegmentReader = struct {
             .allocator = allocator,
             .file_size = file_size,
             .data_end_offset = data_end_offset,
-            .encrypted = is_v3,
+            .encrypted = format.encrypted,
+            .payload_format = format.payload,
             .encryption = encryption,
             .footer = footer_opt,
         };
@@ -943,7 +980,7 @@ pub const SegmentReader = struct {
     pub fn iterator(self: *SegmentReader) BlockIterator {
         return .{
             .reader = self,
-            .offset = SEGMENT_MAGIC.len, // both v2 and v3 magics are the same length
+            .offset = SEGMENT_MAGIC.len, // every magic is the same length
         };
     }
 };
@@ -978,6 +1015,7 @@ pub const Block = struct {
     ///   * `error.UnexpectedEOF` — truncated read.
     ///   * `error.BlockCorrupted` — v2 CRC mismatch or stats.count exceeds MAX_POINTS_PER_BLOCK_ABSOLUTE.
     ///   * `error.DecryptionFailed` — v3 tag check failed.
+    ///   * `error.LegacyTimestampMismatch` — see `decodePayload`.
     ///   * Gorilla decode errors propagate unchanged.
     pub fn decodePoints(self: Block, allocator: Allocator) ![]types.Point {
         // CWE-770 cap.
@@ -1016,8 +1054,37 @@ pub const Block = struct {
         const computed = hasher.final();
         if (computed != self.header.crc32c) return error.BlockCorrupted;
 
-        var decoder = gorilla.GorillaDecoder.init(data, self.header.stats.count);
-        return decoder.decodeAll(allocator);
+        return self.decodePayload(data, allocator);
+    }
+
+    /// Decode a payload whose integrity check has passed, and compare
+    /// the timestamps with the header, which always held the true
+    /// min/max. A mismatch is `error.LegacyTimestampMismatch` in the
+    /// legacy payload format and `error.BlockCorrupted` otherwise.
+    ///
+    /// The check cannot see losses that leave both extremes right (two
+    /// lost carries that cancel out before the last point), nor a block
+    /// that an earlier version already rewrote during compaction: that
+    /// one has a header computed from the wrong timestamps.
+    fn decodePayload(self: Block, payload: []const u8, allocator: Allocator) ![]types.Point {
+        const stats = self.header.stats;
+        const format = self.reader.payload_format;
+        var decoder = gorilla.GorillaDecoder.initFormat(payload, stats.count, format);
+        const points = try decoder.decodeAll(allocator);
+        errdefer allocator.free(points);
+        if (points.len == 0) return points;
+
+        var min_ts = points[0].ts;
+        var max_ts = points[0].ts;
+        for (points) |p| {
+            min_ts = @min(min_ts, p.ts);
+            max_ts = @max(max_ts, p.ts);
+        }
+        if (min_ts != stats.min_ts or max_ts != stats.max_ts) return switch (format) {
+            .legacy => error.LegacyTimestampMismatch,
+            .wide => error.BlockCorrupted,
+        };
+        return points;
     }
 
     fn decodeEncryptedPoints(self: Block, allocator: Allocator) ![]types.Point {
@@ -1045,23 +1112,21 @@ pub const Block = struct {
         const ct_read = try self.reader.file.readPositionalAll(self.reader.io_ctx, ciphertext, self.data_offset);
         if (ct_read != self.header.data_len) return error.UnexpectedEOF;
 
-        // Reconstruct AAD: graph_uuid || "seg" || segment_id || block_index.
+        // Reconstruct AAD: graph_uuid || aadTag || segment_id || block_index.
         var aad: [16 + 3 + 8 + 4]u8 = undefined;
         @memcpy(aad[0..16], &enc.graph_uuid);
-        @memcpy(aad[16..19], "seg");
+        @memcpy(aad[16..19], aadTag(self.reader.payload_format));
         std.mem.writeInt(u64, aad[19..27], enc.segment_id, .little);
         std.mem.writeInt(u32, aad[27..31], self.block_index, .little);
 
         const plaintext = try allocator.alloc(u8, self.header.data_len);
-        errdefer allocator.free(plaintext);
+        defer allocator.free(plaintext);
         // FIPS-0006: block AES-256-GCM open via the seam.
         crypto_backend.Aead.open(.aes_256_gcm, &enc.key, &nonce, &aad, ciphertext, &tag, plaintext) catch {
             return error.DecryptionFailed;
         };
-        defer allocator.free(plaintext);
 
-        var decoder = gorilla.GorillaDecoder.init(plaintext, self.header.stats.count);
-        return decoder.decodeAll(allocator);
+        return self.decodePayload(plaintext, allocator);
     }
 };
 

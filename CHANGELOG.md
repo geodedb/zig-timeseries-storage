@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- New segments use the magics TSSEG004 (plaintext) and TSSEG005 (encrypted) with a block encoding that represents every 64-bit timestamp. TSSEG002 and TSSEG003 segments stay readable; earlier versions refuse the new files. Blocks whose timestamps contradict their header return `LegacyTimestampMismatch` or `BlockCorrupted`, and compaction then keeps its inputs (SONNY-8466).
+
 ## [0.2.27] - 2026-12-21
 
 ### Changed
