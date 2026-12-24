@@ -63,11 +63,9 @@ pub const GorillaEncoder = struct {
     /// `estimated_bits` is clamped to `[MIN_INITIAL_BITS,
     /// MAX_POINTS_PER_BLOCK_ABSOLUTE * 128]`. Closes P-MEM-002.
     ///
-    /// The cap matches the upper limit of what `encodePoint` will
-    /// ever produce — `MAX_POINTS_PER_BLOCK_ABSOLUTE` points at the
-    /// theoretical worst-case 128 bits per point (no compression at
-    /// all). Larger requests are silently clamped because anything
-    /// above the cap would also be refused by `encodePoint`.
+    /// The cap is `MAX_POINTS_PER_BLOCK_ABSOLUTE` points at 128 bits.
+    /// It bounds the initial capacity only: a block without any
+    /// compression needs a little more and grows the bitset.
     pub fn initWithCapacity(allocator: std.mem.Allocator, estimated_bits: usize) !GorillaEncoder {
         const MAX_BITS = limits.MAX_POINTS_PER_BLOCK_ABSOLUTE * 128;
         var cap = estimated_bits;

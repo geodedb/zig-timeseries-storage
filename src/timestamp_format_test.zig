@@ -8,6 +8,7 @@
 const std = @import("std");
 const thread_pool = @import("thread_pool");
 const types = @import("types.zig");
+const limits = @import("limits.zig");
 const gorilla = @import("encoding/gorilla.zig");
 const segment = @import("segment.zig");
 const migration = @import("migration.zig");
@@ -452,5 +453,39 @@ test "timestamp format: damaged payload with a valid CRC is an error" {
                 else => return err,
             }
         }
+    }
+}
+
+test "timestamp format: a full block without any compression stays under the size limit" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const points = try testing.allocator.alloc(Point, limits.MAX_POINTS_PER_BLOCK_ABSOLUTE);
+    defer testing.allocator.free(points);
+    // Every delta-of-delta needs 64 bits, and every XOR (63 significant
+    // bits, alternately without the lowest and the highest) an envelope.
+    var value: i64 = 0;
+    for (points, 0..) |*p, i| {
+        p.* = .{ .ts = if (i % 2 == 0) min_i64 / 4 else max_i64 / 4, .value = value };
+        value ^= @bitCast(if (i % 2 == 0) ~@as(u64, 1) else ~@as(u64, 0) >> 1);
+    }
+
+    for ([_]?segment.EncryptionContext{ null, legacy_encryption }) |enc| {
+        const path = try dir.file("full.tsseg");
+        defer testing.allocator.free(path);
+        {
+            var w = try segment.SegmentWriter.initWithEncryption(testing.allocator, path, enc);
+            defer w.deinit();
+            try w.writeBlock(1, points);
+            try w.sync();
+        }
+        var r = try segment.SegmentReader.initWithEncryption(testing.allocator, path, enc);
+        defer r.deinit();
+        var it = r.iterator();
+        const block = (try it.next()) orelse return error.MissingBlock;
+        // 69 bits of timestamp and 77 of value per point after the first.
+        try testing.expectEqual((128 + (points.len - 1) * 146 + 7) / 8, block.header.data_len);
+        const decoded = try block.decodePoints(testing.allocator);
+        defer testing.allocator.free(decoded);
+        try expectPoints(points, decoded);
     }
 }

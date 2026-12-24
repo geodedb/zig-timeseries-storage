@@ -7,6 +7,7 @@
 const std = @import("std");
 const thread_pool = @import("thread_pool");
 const types = @import("types.zig");
+const limits = @import("limits.zig");
 const engine_mod = @import("engine.zig");
 const Engine = engine_mod.Engine;
 
@@ -308,4 +309,32 @@ test "engine: compaction keeps every point when an allocation fails" {
         if (!failing.has_induced_failure) break;
     }
     try testing.expect(fail_after > 10);
+}
+
+test "flush: a series with more points than one block holds" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    var pool = try thread_pool.ThreadPool.init(testing.allocator, .{ .max_threads = 1 });
+    defer pool.deinit();
+    var eng = try Engine.init(testing.allocator, .{ .data_dir = dir.path }, &pool);
+    defer eng.deinit();
+
+    const total = limits.MAX_POINTS_PER_BLOCK_ABSOLUTE + 5000;
+    var batch: [5000]Point = undefined;
+    var next: usize = 0;
+    while (next < total) {
+        const n = @min(batch.len, total - next);
+        for (batch[0..n], next..) |*p, i| p.* = .{ .ts = @intCast(i), .value = @intCast(i) };
+        try eng.appendPoints(1, batch[0..n]);
+        next += n;
+    }
+    try eng.flush();
+    waitIdle(&eng);
+    try testing.expectEqual(@as(usize, 1), eng.man.segments.items.len);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var it = try eng.queryPoints(arena.allocator(), 1, 0, std.math.maxInt(i64));
+    for (0..total) |i| try testing.expectEqual(@as(i64, @intCast(i)), (it.next() orelse return error.MissingPoint).ts);
+    try testing.expect(it.next() == null);
 }

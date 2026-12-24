@@ -2085,8 +2085,8 @@ pub const Engine = struct {
         );
         defer writer.deinit();
 
-        // Emit one block per (series_id, points) pair across every
-        // shard. `forEachSeries` holds the shard mutex during each
+        // Emit the blocks of every (series_id, points) pair across every
+        // shard, more than one when a series exceeds the block limit. `forEachSeries` holds the shard mutex during each
         // visit so the slice the writer reads is stable.
         // `points_written` counts exactly what lands in the segment
         // — it feeds the manifest's per-segment point_count.
@@ -2095,8 +2095,12 @@ pub const Engine = struct {
             points_written: *u64,
 
             fn visit(self_ctx: @This(), id: types.SeriesId, items: []const types.Point) anyerror!void {
-                if (items.len == 0) return;
-                try self_ctx.writer.writeBlock(id, items);
+                var rest = items;
+                while (rest.len > 0) {
+                    const n = @min(rest.len, limits.MAX_POINTS_PER_BLOCK_ABSOLUTE);
+                    try self_ctx.writer.writeBlock(id, rest[0..n]);
+                    rest = rest[n..];
+                }
                 self_ctx.points_written.* += items.len;
             }
         };
