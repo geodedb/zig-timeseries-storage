@@ -1046,6 +1046,8 @@ pub const Engine = struct {
         const wal_dir = try std.Io.Dir.cwd().openDir(io, config.data_dir, .{ .iterate = true });
         errdefer wal_dir.close(io);
 
+        if (man.is_new) man.ts_uuid = try newIdentity(io, wal_dir);
+
         // An id names one segment for good: a file the manifest does not
         // list may hold points that the lost slot listed.
         const on_disk = try scanSegmentFiles(io, wal_dir);
@@ -1249,6 +1251,20 @@ pub const Engine = struct {
         }
     }
 
+    /// The identity for a store without a manifest: the one in `ts.uuid`
+    /// if an earlier open wrote it, or a random one. It ends up in every
+    /// manifest and, in an encrypted store, binds the segments to it.
+    /// (Stores created before 0.2.28 have an identity of zeros.)
+    fn newIdentity(io: std.Io, dir: std.Io.Dir) ![16]u8 {
+        var id: [16]u8 = undefined;
+        if (dir.openFile(io, wal_manager.TS_IDENTITY_FILE, .{})) |file| {
+            defer file.close(io);
+            if (try file.readPositionalAll(io, &id, 0) == id.len) return id;
+        } else |err| if (err != error.FileNotFound) return err;
+        try crypto_backend.Csprng.bytes(&id);
+        return id;
+    }
+
     const SegmentFiles = struct { highest_id: u64 = 0, has_files: bool = false };
 
     /// Highest id among the names `<id>.tsseg` in the data directory, and
@@ -1272,9 +1288,11 @@ pub const Engine = struct {
     /// died before the first block landed.
     ///
     /// In `fail_closed` mode any failure aborts the open. In
-    /// `salvage` mode the broken segment is removed from the
+    /// `salvage` mode a missing or damaged segment is removed from the
     /// in-memory manifest (no on-disk change) so the engine can come
-    /// up; this is documented as a recovery escape hatch.
+    /// up; this is documented as a recovery escape hatch. Any other
+    /// error aborts the open there too: the next save would make the
+    /// removal of a good segment permanent.
     fn verifySegments(
         allocator: Allocator,
         io: std.Io,
@@ -1299,11 +1317,16 @@ pub const Engine = struct {
                 if (integrity_counter) |c| c.* += 1;
                 switch (policy) {
                     .fail_closed => return err,
-                    .salvage => {
+                    .salvage => switch (err) {
                         // Drop the bad segment but keep going. We
                         // do NOT touch the on-disk manifest here —
                         // the next legitimate save() will rewrite it.
-                        continue;
+                        error.SegmentFileMissing, error.SegmentCorrupted => {
+                            log.warn("segment {d} is dropped from the manifest ({s})", .{ seg.id, @errorName(err) });
+                            continue;
+                        },
+                        // Says nothing about the segment.
+                        else => return err,
                     },
                 }
             }
@@ -1381,10 +1404,9 @@ pub const Engine = struct {
                 const ReplayCtx = struct {
                     allocator: Allocator,
                     mem: *memtable.Memtable,
-                    dropped: ?*u64,
 
                     fn apply(self: @This(), rec: *const wal_record.WalRecord) anyerror!void {
-                        try applyWalRecord(self.allocator, self.mem, rec, self.dropped);
+                        try applyWalRecord(self.allocator, self.mem, rec);
                     }
                 };
                 var failure: ?wal_manager.ReplayFailure = null;
@@ -1392,7 +1414,7 @@ pub const Engine = struct {
                     start_lsn,
                     allocator,
                     &failure,
-                    ReplayCtx{ .allocator = allocator, .mem = mem, .dropped = dropped_counter },
+                    ReplayCtx{ .allocator = allocator, .mem = mem },
                     ReplayCtx.apply,
                 ) catch |err| return err;
             },
@@ -1403,7 +1425,12 @@ pub const Engine = struct {
                     allocator.free(records);
                 }
                 for (records) |*r| {
-                    try applyWalRecord(allocator, mem, r, dropped_counter);
+                    applyWalRecord(allocator, mem, r) catch |err| switch (err) {
+                        error.InvalidFormat => if (dropped_counter) |c| {
+                            c.* += 1;
+                        },
+                        else => return err,
+                    };
                 }
             },
         }
@@ -1412,27 +1439,17 @@ pub const Engine = struct {
     /// Apply a single decoded WAL record to the memtable. Only
     /// `append_points` records are replayed — other record types are
     /// metadata-only and have already taken effect by the time the
-    /// manifest reaches a consistent state. Malformed payload
-    /// (truncated header or non-16-byte point stride) is skipped per
-    /// the original recovery behaviour; the strict path validates the
-    /// envelope (header + CRC32C) but cannot diagnose payload-level
-    /// corruption short of an inner re-encoding.
-    ///
-    /// `dropped_counter` (optional) is incremented for every payload
-    /// silently skipped, feeding the `wal_records_dropped` observability
-    /// counter (P-OBS-001). Non-`append_points` records do NOT count
-    /// as drops — they are deliberately ignored, not dropped.
+    /// manifest reaches a consistent state. A malformed payload
+    /// (truncated header or non-16-byte point stride) is
+    /// `error.InvalidFormat`: it fails a strict replay, and a lossy one
+    /// counts the record in `wal_records_dropped` (P-OBS-001).
     fn applyWalRecord(
         allocator: Allocator,
         mem: *memtable.Memtable,
         rec: *const wal_record.WalRecord,
-        dropped_counter: ?*u64,
     ) !void {
         if (rec.record_type != .append_points) return;
-        if (rec.payload.len < 16 or (rec.payload.len - 16) % 16 != 0) {
-            if (dropped_counter) |c| c.* += 1;
-            return;
-        }
+        if (rec.payload.len < 16 or (rec.payload.len - 16) % 16 != 0) return error.InvalidFormat;
 
         const series_id = std.mem.readInt(u128, rec.payload[0..16], .little);
         const num_points = (rec.payload.len - 16) / 16;

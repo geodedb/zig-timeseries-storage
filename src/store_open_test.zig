@@ -7,7 +7,8 @@
 const std = @import("std");
 const testing = std.testing;
 const thread_pool = @import("thread_pool");
-const Engine = @import("engine.zig").Engine;
+const engine = @import("engine.zig");
+const Engine = engine.Engine;
 const manifest = @import("manifest.zig");
 const segment = @import("segment.zig");
 
@@ -202,4 +203,80 @@ test "compaction: a damaged segment stays, whatever the damage" {
         defer testing.allocator.free(after);
         try testing.expectEqualSlices(u8, good[0..len], after);
     }
+}
+
+test "identity: a new store gets one of its own" {
+    var stores: [2]Store = undefined;
+    var ids: [2][16]u8 = undefined;
+    for (&stores, &ids, 0..) |*s, *id, i| {
+        try s.init(if (i == 0) 1 else 0);
+        errdefer s.deinit();
+        const file = try s.read("ts.uuid");
+        defer testing.allocator.free(file);
+        @memcpy(id, file);
+        try testing.expect(!std.mem.allEqual(u8, id, 0));
+        // The same one after reopening, with and without a manifest.
+        var eng = try s.open();
+        defer eng.deinit();
+        try testing.expectEqual(id.*, eng.man.ts_uuid);
+    }
+    defer for (&stores) |*s| s.deinit();
+    try testing.expect(!std.mem.eql(u8, &ids[0], &ids[1]));
+    // The manifest of one store is refused with the identity of the other.
+    try stores[0].tmp.dir.writeFile(io, .{ .sub_path = "ts.uuid", .data = &ids[1] });
+    try stores[0].expectRefused(error.UuidMismatch);
+}
+
+test "identity: a store of an earlier version keeps zero" {
+    var s: Store = undefined;
+    try s.init(0);
+    defer s.deinit();
+    const zero: [16]u8 = @splat(0);
+    try s.tmp.dir.writeFile(io, .{ .sub_path = "ts.uuid", .data = &zero });
+    for (0..2) |i| {
+        var eng = try s.open();
+        defer eng.deinit();
+        try testing.expectEqual(zero, eng.man.ts_uuid);
+        try eng.appendPoints(1, &.{.{ .ts = @intCast(i), .value = 1 }});
+        try eng.flush();
+    }
+}
+
+test "salvage: only a damaged or missing segment is dropped" {
+    var s: Store = undefined;
+    try s.init(2);
+    defer s.deinit();
+    const config: engine.EngineConfig = .{ .data_dir = s.path, .wal_recovery = .salvage };
+    // Cannot be opened, which says nothing about its content.
+    const good = try s.read("1.tsseg");
+    defer testing.allocator.free(good);
+    try s.tmp.dir.deleteFile(io, "1.tsseg");
+    try s.tmp.dir.symLink(io, "1.tsseg", "1.tsseg", .{});
+    try testing.expectError(error.SymLinkLoop, Engine.init(testing.allocator, config, &s.pool));
+    try s.tmp.dir.deleteFile(io, "1.tsseg");
+
+    try s.tmp.dir.writeFile(io, .{ .sub_path = "1.tsseg", .data = good[0..20] });
+    var eng = try Engine.init(testing.allocator, config, &s.pool);
+    defer eng.deinit();
+    try expectTimestamps(&eng, &.{2});
+}
+
+test "replay: a record with a malformed payload" {
+    var s: Store = undefined;
+    try s.init(0);
+    defer s.deinit();
+    {
+        var eng = try s.open();
+        defer eng.deinit();
+        try eng.appendPoints(1, &.{.{ .ts = 1, .value = 1 }});
+        const payload: [21]u8 = @splat(0);
+        var rec = @import("wal_record.zig").WalRecord{ .lsn = 0, .record_type = .append_points, .payload = &payload, .checksum = 0 };
+        _ = try eng.wal.appendRecord(&rec);
+        try eng.appendPoints(1, &.{.{ .ts = 2, .value = 2 }});
+    }
+    try s.expectRefused(error.InvalidFormat);
+    var eng = try Engine.init(testing.allocator, .{ .data_dir = s.path, .wal_recovery = .salvage }, &s.pool);
+    defer eng.deinit();
+    try expectTimestamps(&eng, &.{ 1, 2 });
+    try testing.expectEqual(1, eng.stats().wal_records_dropped);
 }

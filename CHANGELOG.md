@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Segment readers in use by a query keep their address while the reader cache changes (SONNY-8466).
 - The footer migration checks the blocks of a segment and writes a footer only where nothing but a partial footer follows them. It returns `SegmentCorrupted` for other files and leaves them unchanged. `migrateSegment` replaces its destination at the end, also when that is the source (SONNY-8466).
 - Segments with a partial or damaged footer are read without it. Compaction leaves out a damaged segment and merges the others (SONNY-8466).
+- A new store gets a random identity in `ts.uuid` and its manifests. Existing stores keep theirs. An earlier version opens a new store once it has a manifest, that is after its first flush or sync (SONNY-8466).
+- `wal_recovery = .salvage` drops a segment only when it is missing or damaged; any other error fails the open. `.fail_closed` returns `InvalidFormat` for a WAL record with a malformed payload (SONNY-8466).
 - `backup.snapshot` copies one consistent state of an engine in use, with every point appended before the call, and syncs the files and the directory. `Engine.holdFiles` and `releaseFiles` give the same to callers that copy the files themselves (SONNY-8466).
 - `backup.restore` returns `InvalidBackupSource` for a directory without a manifest or with a damaged manifest slot. `backup.restoreWithKey` restores an encrypted store (SONNY-8466).
 - Compaction leaves segments that overlap an unreadable one where they are (SONNY-8466).
