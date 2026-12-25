@@ -116,6 +116,9 @@ pub const WalManager = struct {
     /// after open still covers records recovered from a previous run.
     /// Guarded by `mu`.
     unsynced: bool = true,
+    /// The WAL was replaced by a shorter copy, and the directory has not
+    /// been synced since: records synced to the copy may not be found.
+    renamed: bool = false,
     /// Number of fdatasyncs issued against `ts.wal` (SONNY-6634).
     sync_count: std.atomic.Value(u64) = .init(0),
 
@@ -205,6 +208,10 @@ pub const WalManager = struct {
 
     /// Mutex-held variant of `sync`. Caller MUST hold `self.mu`.
     fn syncLocked(self: *WalManager) !void {
+        if (self.renamed) {
+            try fs_sync.syncDir(self.inner.dir);
+            self.renamed = false;
+        }
         if (!self.unsynced) return;
         try self.inner.sync();
         self.unsynced = false;
@@ -351,6 +358,8 @@ pub const WalManager = struct {
 
     /// Mutex-held variant of `truncate`. Caller MUST hold `self.mu`.
     fn truncateLocked(self: *WalManager, up_to_lsn: u64) !void {
+        // Also after an error, which does not say how far it got.
+        self.renamed = true;
         try self.inner.compact(up_to_lsn);
     }
 
@@ -376,23 +385,25 @@ pub const WalManager = struct {
 
 fn ensureTsIdentity(wal_dir: std.Io.Dir, ts_uuid: [16]u8, create_if_missing: bool) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const file = wal_dir.openFile(io, TS_IDENTITY_FILE, .{ .mode = .read_write }) catch |err| switch (err) {
-        error.FileNotFound => if (!create_if_missing) {
-            return error.FileNotFound;
-        } else blk: {
-            const new_file = try wal_dir.createFile(io, TS_IDENTITY_FILE, .{ .read = true, .permissions = fs_perm.ownerOnlyMode(0o600) });
-            break :blk new_file;
-        },
-        else => return err,
-    };
-    defer file.close(io);
-
     var stored_uuid: [16]u8 = undefined;
-    const bytes_read = try file.readPositionalAll(io, &stored_uuid, 0);
+    const bytes_read = blk: {
+        const file = wal_dir.openFile(io, TS_IDENTITY_FILE, .{}) catch |err| {
+            if (err == error.FileNotFound and create_if_missing) break :blk 0;
+            return err;
+        };
+        defer file.close(io);
+        break :blk try file.readPositionalAll(io, &stored_uuid, 0);
+    };
     if (bytes_read == 0) {
-        try file.writePositionalAll(io, &ts_uuid, 0);
-        try file.sync(io);
-        return;
+        // All of it or nothing: a part of an identity is refused below.
+        var atomic = try wal_dir.createFileAtomic(io, TS_IDENTITY_FILE, .{
+            .permissions = fs_perm.ownerOnlyMode(0o600),
+            .replace = true,
+        });
+        defer atomic.deinit(io);
+        try atomic.file.writeStreamingAll(io, &ts_uuid);
+        try atomic.file.sync(io);
+        return atomic.replace(io);
     }
     if (bytes_read != stored_uuid.len) return error.InvalidData;
     if (!std.mem.eql(u8, &stored_uuid, &ts_uuid)) return error.UuidMismatch;

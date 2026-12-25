@@ -2235,6 +2235,11 @@ pub const Engine = struct {
         const seg_name = try segment.segmentPath(self.allocator, self.config.data_dir, seg_id);
         defer self.allocator.free(seg_name);
 
+        // Until there is a manifest, a segment is recognised as the rest of
+        // an interrupted flush by the WAL, which must hold its points. If it
+        // cannot be synced, the points still go to the segment.
+        if (self.man.counter == 0) self.wal.sync() catch {};
+
         // A retry writes a new file. Once the publish has started the
         // manifest on disk may name this one, so it stays then.
         var publishing = false;

@@ -233,6 +233,32 @@ pub fn build(b: *std.Build) void {
     if (tsan) wal_recovery_tests.root_module.sanitize_thread = true;
     wal_recovery_step.dependOn(&b.addRunArtifact(wal_recovery_tests).step);
 
+    // Random operations with a power loss at a random change to the disk.
+    // `tests/disk_shim.zig` takes the place of functions of the Linux libc.
+    // Not part of `test-all` while wal 0.1.29 is pinned, which can stop with
+    // a panic when a sync fails. A newer checkout is used with `--fork`.
+    const crash_step = b.step("test-crash-model", "Compare a store with a model after power losses (Linux)");
+    const crash_options = b.addOptions();
+    crash_options.addOption(u64, "runs", b.option(u64, "crash-runs", "Number of stores in test-crash-model") orelse 60);
+    crash_options.addOption(?u64, "seed", b.option(u64, "crash-seed", "Seed of the first store in test-crash-model"));
+    const crash_tests = b.addTest(.{
+        .root_module = importedModule(b, "tests/crash_model.zig", target, optimize, module, thread_pool, crypto_backend_mod),
+    });
+    crash_tests.root_module.link_libc = true;
+    crash_tests.root_module.addOptions("options", crash_options);
+    if (target.result.os.tag == .linux) {
+        crash_tests.root_module.addObject(b.addObject(.{
+            .name = "disk_shim",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/disk_shim.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        }));
+        crash_step.dependOn(&b.addRunArtifact(crash_tests).step);
+    }
+
     const all_tests_step = b.step("test-all", "Run unit, integration, stress, and e2e suites");
     all_tests_step.dependOn(&b.addRunArtifact(unit_tests).step);
     all_tests_step.dependOn(&b.addRunArtifact(integration_tests).step);
