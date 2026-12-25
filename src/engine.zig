@@ -3194,9 +3194,23 @@ pub const Engine = struct {
             const block = maybe_block orelse break;
             if (remaining_blocks) |rem| remaining_blocks = rem - 1;
 
-            if (block.header.series_id != series_id) continue;
-            if (block.header.stats.max_ts < start_ts) continue;
-            if (block.header.stats.min_ts > end_ts) continue;
+            // A block is skipped for what its header says, so the header is
+            // checked first: damage is an error, not a gap in the result.
+            if (block.header.series_id != series_id) {
+                if (!reader_ptr.encrypted) {
+                    try block.verify(self.allocator);
+                } else if (remaining_blocks != null) {
+                    // Only the index can contradict the id here.
+                    return error.BlockCorrupted;
+                }
+                // Not consecutive, though indexed: look at all that follow.
+                remaining_blocks = null;
+                continue;
+            }
+            if (block.header.stats.max_ts < start_ts or block.header.stats.min_ts > end_ts) {
+                try block.verify(self.allocator);
+                continue;
+            }
 
             const pts = block.decodePoints(arena) catch |err| pts: {
                 if (err != error.LegacyTimestampMismatch or self.config.legacy_timestamps == .fail) return err;

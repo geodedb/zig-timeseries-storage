@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Queries verify a block before they skip it because of its header, and return an error for a damaged one (SONNY-8466).
+- New segments, manifests and WAL files are followed by an fsync of their directory (SONNY-8466).
 - `deinit`, `flush` and `compactAll` return when the thread pool was shut down with `cancel_pending` before a queued flush or compaction ran. Such a flush returns `FlushFailed`, `lastBackgroundError` returns `TaskCancelled`, and the points stay in the WAL (SONNY-8466).
 - The WAL checkpoint of a flush covers exactly the points in its segment, also across restarts (SONNY-8466).
 - Compaction and segment readers release everything they hold when an allocation fails (SONNY-8466).

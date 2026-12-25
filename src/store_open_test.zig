@@ -280,3 +280,70 @@ test "replay: a record with a malformed payload" {
     try expectTimestamps(&eng, &.{ 1, 2 });
     try testing.expectEqual(1, eng.stats().wal_records_dropped);
 }
+
+/// Flips every bit of the header of a block: a query then fails or returns
+/// every point, whatever its time range.
+fn testDamagedHeader(encryption_key: ?[32]u8, indexed: bool) !void {
+    var s: Store = undefined;
+    try s.init(0);
+    defer s.deinit();
+    const config: engine.EngineConfig = .{ .data_dir = s.path, .encryption_key = encryption_key };
+    {
+        var eng = try Engine.init(testing.allocator, config, &s.pool);
+        defer eng.deinit();
+        // Compaction output blocks hold 256 points.
+        for ([_]u128{ 1, 2 }) |series| {
+            for (0..600) |ts| try eng.appendPoints(series, &.{.{ .ts = @intCast(ts), .value = 1 }});
+        }
+        try eng.flush();
+        try eng.compactAll();
+    }
+    const good = try s.read("2.tsseg");
+    defer testing.allocator.free(good);
+    const path = try segment.segmentPath(testing.allocator, s.path, 2);
+    defer testing.allocator.free(path);
+    var offsets: [6]u64 = undefined;
+    var data_end: u64 = 0;
+    {
+        var r = try segment.SegmentReader.initWithEncryption(testing.allocator, path, if (encryption_key) |k| .{ .key = k, .graph_uuid = @splat(0), .segment_id = 2 } else null);
+        defer r.deinit();
+        data_end = r.data_end_offset;
+        var it = r.iterator();
+        for (&offsets) |*o| o.* = (try it.next()).?.header_offset;
+        try testing.expectEqual(null, try it.next());
+    }
+    const bad = try testing.allocator.dupe(u8, if (indexed) good else good[0..@intCast(data_end)]);
+    defer testing.allocator.free(bad);
+    for (offsets) |offset| {
+        for (0..segment.BlockHeader.encoded_size * 8) |bit| {
+            const byte = &bad[@intCast(offset + bit / 8)];
+            const mask = @as(u8, 1) << @intCast(bit % 8);
+            byte.* ^= mask;
+            defer byte.* ^= mask;
+            try s.tmp.dir.writeFile(io, .{ .sub_path = "2.tsseg", .data = bad });
+            var eng = try Engine.init(testing.allocator, config, &s.pool);
+            defer eng.deinit();
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            for ([_][2]i64{ .{ 0, 599 }, .{ 300, 310 } }) |range| {
+                const it = eng.queryPoints(arena.allocator(), 1, range[0], range[1]) catch continue;
+                var ts = range[0];
+                while (it.next()) |pt| : (ts += 1) try testing.expectEqual(ts, pt.ts);
+                errdefer std.debug.print("block at {d}, bit {d}\n", .{ offset, bit });
+                try testing.expectEqual(range[1] + 1, ts);
+            }
+        }
+    }
+}
+
+test "query: a damaged block header hides no points" {
+    try testDamagedHeader(null, true);
+}
+
+test "query: a damaged block header hides no points without an index" {
+    try testDamagedHeader(null, false);
+}
+
+test "query: a damaged block header hides no points in an encrypted segment" {
+    try testDamagedHeader(@splat(3), true);
+}

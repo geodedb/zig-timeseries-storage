@@ -199,6 +199,10 @@ pub const Compactor = struct {
                 self.noteUnreadable(i, err);
                 return err;
             }) |blk| {
+                if (!r.indexAgrees(blk)) {
+                    self.noteUnreadable(i, error.BlockCorrupted);
+                    return error.BlockCorrupted;
+                }
                 const gop = try series_blocks.getOrPut(blk.header.series_id);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = std.ArrayList(BlockInfo).empty;

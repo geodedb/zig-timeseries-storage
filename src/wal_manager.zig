@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const wal_lib = @import("wal");
 const wal_record = @import("wal_record.zig");
 const fs_perm = @import("fs_perm.zig");
+const fs_sync = @import("fs_sync.zig");
 const WalRecord = wal_record.WalRecord;
 pub const TS_IDENTITY_FILE = "ts.uuid";
 pub const WAL_FILE = "ts.wal";
@@ -137,6 +138,9 @@ pub const WalManager = struct {
             .checkpoint = true,
             .salvage_corrupt_records = config.salvage_corrupt_records,
         });
+        errdefer inner.deinit();
+        // The entries of a new identity file and a new WAL.
+        try fs_sync.syncDir(wal_dir);
 
         return WalManager{
             .allocator = allocator,

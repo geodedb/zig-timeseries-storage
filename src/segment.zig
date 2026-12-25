@@ -7,6 +7,7 @@ const limits = @import("limits.zig");
 const gorilla = @import("encoding/gorilla.zig");
 const crypto_backend = @import("crypto_backend");
 const fs_perm = @import("fs_perm.zig");
+const fs_sync = @import("fs_sync.zig");
 
 const Allocator = std.mem.Allocator;
 const owner_only_file_mode = 0o600;
@@ -564,6 +565,8 @@ pub const EncryptionContext = struct {
 
 pub const SegmentWriter = struct {
     file: std.Io.File,
+    /// The directory of `file`.
+    dir: std.Io.Dir,
     io_ctx: std.Io,
     allocator: Allocator,
     encryption: ?EncryptionContext = null,
@@ -620,6 +623,8 @@ pub const SegmentWriter = struct {
             .permissions = fs_perm.ownerOnlyMode(owner_only_file_mode),
         });
         errdefer file.close(io);
+        const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+        errdefer dir.close(io);
 
         // Magic depends on whether the file is encrypted.
         if (encryption != null) {
@@ -630,6 +635,7 @@ pub const SegmentWriter = struct {
 
         return SegmentWriter{
             .file = file,
+            .dir = dir,
             .io_ctx = io,
             .allocator = allocator,
             .encryption = encryption,
@@ -642,12 +648,13 @@ pub const SegmentWriter = struct {
         if (self.encoder) |*enc| enc.deinit();
         self.encoder = null;
         self.series_index.deinit(self.allocator);
+        self.dir.close(self.io_ctx);
         self.file.close(self.io_ctx);
     }
 
     /// Force every previously-written byte to durable storage by
     /// issuing fsync(2) (or the platform equivalent) against the
-    /// underlying file. Callers must invoke this BEFORE the segment
+    /// underlying file, and the file's name against its directory. Callers must invoke this BEFORE the segment
     /// is referenced from the manifest — without the fsync, a crash
     /// between manifest commit and the kernel's background flush
     /// would leave the manifest pointing at a segment whose blocks
@@ -661,6 +668,7 @@ pub const SegmentWriter = struct {
     pub fn sync(self: *SegmentWriter) !void {
         try self.writeFooterIfNeeded();
         try self.file.sync(self.io_ctx);
+        try fs_sync.syncDir(self.dir);
     }
 
     /// Serialise the accumulated `series_index` into the optional
@@ -1055,6 +1063,15 @@ pub const SegmentReader = struct {
         return f.lookup(series_id);
     }
 
+    /// Whether the footer, if there is one, has the block under the series
+    /// that its header names. (In an encrypted segment nothing else checks
+    /// that id.)
+    pub fn indexAgrees(self: *const SegmentReader, block: Block) bool {
+        const f = self.footer orelse return true;
+        const hit = f.lookup(block.header.series_id) orelse return false;
+        return block.block_index -% hit.block_index < hit.count;
+    }
+
     /// Block iterator for reading through a segment.
     pub const BlockIterator = struct {
         reader: *SegmentReader,
@@ -1067,7 +1084,9 @@ pub const SegmentReader = struct {
             // footer's starting offset for indexed segments. This is
             // what prevents the iterator from trying to parse the
             // FOOTER_BODY bytes as a `BlockHeader`.
-            if (self.offset >= self.reader.data_end_offset) return null;
+            if (self.offset == self.reader.data_end_offset) return null;
+            // The header of the previous block named a wrong length.
+            if (self.offset > self.reader.data_end_offset) return error.BlockCorrupted;
 
             var hdr_buf: [BlockHeader.encoded_size]u8 = undefined;
             const read_len = try self.reader.file.readPositionalAll(self.reader.io_ctx, &hdr_buf, self.offset);
@@ -1143,6 +1162,23 @@ pub const Block = struct {
         return self.decode(allocator, false);
     }
 
+    /// Check a block that a caller is about to skip because of its header.
+    /// The checks are those of `decodePoints`; only the CRC32C of a
+    /// plaintext block covers all of the header, `series_id` included.
+    pub fn verify(self: Block, allocator: Allocator) !void {
+        if (self.reader.encrypted) {
+            const points = self.decode(allocator, false) catch |err| switch (err) {
+                // The header is right, see `decodePayload`.
+                error.LegacyTimestampMismatch => return,
+                else => return err,
+            };
+            allocator.free(points);
+        } else {
+            if (self.header.data_len > limits.MAX_BLOCK_DATA_LEN) return error.BlockTooLarge;
+            allocator.free(try self.readVerified(allocator));
+        }
+    }
+
     /// Like `decodePoints`, but return the points as decoded where that
     /// fails with `error.LegacyTimestampMismatch`: the values are right,
     /// timestamps can be wrong and out of order.
@@ -1161,7 +1197,9 @@ pub const Block = struct {
         // MAX_POINTS_PER_BLOCK_ABSOLUTE points per block, so a
         // larger count is corruption by definition. Reject it before
         // any payload read or decoder allocation.
+        // A block without points is never written either.
         if (self.header.stats.count > limits.MAX_POINTS_PER_BLOCK_ABSOLUTE) return error.BlockCorrupted;
+        if (self.header.stats.count == 0) return error.BlockCorrupted;
 
         if (self.reader.encrypted) {
             return self.decodeEncryptedPoints(allocator, as_written);
@@ -1170,8 +1208,15 @@ pub const Block = struct {
     }
 
     fn decodePlaintextPoints(self: Block, allocator: Allocator, as_written: bool) ![]types.Point {
-        const data = try allocator.alloc(u8, self.header.data_len);
+        const data = try self.readVerified(allocator);
         defer allocator.free(data);
+        return self.decodePayload(data, allocator, as_written);
+    }
+
+    /// The payload of a plaintext block, after its CRC32C check.
+    fn readVerified(self: Block, allocator: Allocator) ![]u8 {
+        const data = try allocator.alloc(u8, self.header.data_len);
+        errdefer allocator.free(data);
 
         const read_len = try self.reader.file.readPositionalAll(self.reader.io_ctx, data, self.data_offset);
         if (read_len != self.header.data_len) return error.UnexpectedEOF;
@@ -1186,8 +1231,7 @@ pub const Block = struct {
         hasher.update(data);
         const computed = hasher.final();
         if (computed != self.header.crc32c) return error.BlockCorrupted;
-
-        return self.decodePayload(data, allocator, as_written);
+        return data;
     }
 
     /// Decode a payload whose integrity check has passed, and compare
@@ -1206,7 +1250,6 @@ pub const Block = struct {
         var decoder = gorilla.GorillaDecoder.initFormat(payload, stats.count, format);
         const points = try decoder.decodeAll(allocator);
         errdefer allocator.free(points);
-        if (points.len == 0) return points;
 
         var min_ts = points[0].ts;
         var max_ts = points[0].ts;

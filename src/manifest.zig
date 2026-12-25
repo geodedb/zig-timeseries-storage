@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const limits = @import("limits.zig");
 const crypto_backend = @import("crypto_backend");
 const fs_perm = @import("fs_perm.zig");
+const fs_sync = @import("fs_sync.zig");
 // fips-exempt: non-security — CRC32 manifest framing checksum, not
 // adversary-resistant integrity (AES-GCM tag covers that).
 const Crc32 = std.hash.crc.Crc32Iscsi;
@@ -823,6 +824,9 @@ pub const Manifest = struct {
         try tmp_file.sync(io);
 
         try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
+        // Without this the rename may not survive a power loss, while the
+        // WAL records behind the new checkpoint are already trimmed.
+        try fs_sync.syncDirPath(std.fs.path.dirname(path) orelse "");
     }
 
     pub fn readFromFile(allocator: Allocator, path: []const u8) !?Manifest {
