@@ -30,7 +30,7 @@ comptime {
 
 /// Pick the shard index for a given series id. Single bitwise-AND,
 /// inlined by the compiler.
-inline fn shardIndex(id: types.SeriesId) usize {
+pub inline fn shardIndex(id: types.SeriesId) usize {
     // SeriesId is a u128. Masking the low usize-sized bits is enough —
     // NUM_SHARDS-1 is a small power-of-two-minus-one so the upper
     // bits do not matter for distribution.
@@ -88,6 +88,9 @@ inline fn shardIndex(id: types.SeriesId) usize {
 /// `getSortedPoints` — each shard mutex covers exactly the state it
 /// guards. Bulk operations (`ensureAllSorted`, `clear`, `deinit`)
 /// lock every shard in shard-index order to avoid deadlock.
+///
+/// Points with the same timestamp are kept in the order of their arrival;
+/// the last one counts.
 pub const Memtable = struct {
     allocator: Allocator,
     shards: [NUM_SHARDS]Shard,
@@ -198,8 +201,10 @@ pub const Memtable = struct {
         }
     }
 
+    /// Points with the same timestamp stay in the order of their arrival,
+    /// so every sort here is a stable one.
     fn lessThan(_: void, a: types.Point, b: types.Point) bool {
-        return if (a.ts == b.ts) a.value < b.value else a.ts < b.ts;
+        return a.ts < b.ts;
     }
 
     /// Append `points` to the per-series list. If the incoming batch
@@ -306,7 +311,7 @@ pub const Memtable = struct {
         defer shard.mu.unlock(io);
         if (shard.series.getPtr(id)) |entry| {
             if (!entry.sorted) {
-                std.sort.pdq(types.Point, entry.points.items, {}, lessThan);
+                std.sort.block(types.Point, entry.points.items, {}, lessThan);
                 entry.sorted = true;
             }
             try out.appendSlice(out_alloc, entry.points.items);
@@ -329,7 +334,7 @@ pub const Memtable = struct {
             var it = shard.series.valueIterator();
             while (it.next()) |entry| {
                 if (!entry.sorted) {
-                    std.sort.pdq(types.Point, entry.points.items, {}, lessThan);
+                    std.sort.block(types.Point, entry.points.items, {}, lessThan);
                     entry.sorted = true;
                 }
             }

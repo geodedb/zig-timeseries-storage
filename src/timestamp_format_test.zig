@@ -565,11 +565,12 @@ test "timestamp format: compaction leaves out a segment it cannot decode" {
 
     var eng = try Engine.init(testing.allocator, .{ .data_dir = dir.path }, &pool);
     defer eng.deinit();
-    // More flushes than the background trigger needs, overlapping the
-    // unreadable segment in time.
+    // More flushes than the background trigger needs, all after the
+    // unreadable segment in time (what overlaps it stays as well).
+    const after = eng.man.segments.items[0].max_ts + 1;
     var expected: [8]Point = undefined;
     for (&expected, 0..) |*p, i| {
-        p.* = .{ .ts = legacy_ambiguous_points[0].ts + @as(i64, @intCast(i)), .value = 1 };
+        p.* = .{ .ts = after + @as(i64, @intCast(i)), .value = 1 };
         try eng.appendPoints(2, p[0..1]);
         try eng.flush();
     }

@@ -866,6 +866,11 @@ pub const Engine = struct {
     /// at rotation are exactly those in the rotated memtable. Taken after
     /// `mu`; never take `mu` while holding it.
     append_gate: std.Io.RwLock = .init,
+    /// One lock per memtable shard, held from the WAL record of an append
+    /// to its insert: a series has its points in memory in the order of
+    /// their records, so a replay finds the same newest value. Taken after
+    /// `append_gate`.
+    append_order: [memtable.NUM_SHARDS]std.Io.Mutex = @splat(.init),
     pool: *thread_pool.ThreadPool,
     /// Heap-allocated multi-threaded IO context owned by this engine
     /// when the caller did NOT supply one in `EngineConfig.io`. Heap-
@@ -1693,6 +1698,10 @@ pub const Engine = struct {
         points: []const types.Point,
         payload: []const u8,
     ) !void {
+        const order = &self.append_order[memtable.shardIndex(series_id)];
+        order.lockUncancelable(self.io);
+        defer order.unlock(self.io);
+
         // WAL append: `WalManager` has its own internal mutex
         // (ENT-006) so concurrent calls serialise inside the WAL
         // layer without holding `engine.mu`.
@@ -2313,13 +2322,9 @@ pub const Engine = struct {
     fn triggerCompaction(self: *Engine) !void {
         const io = self.io;
         self.mu.lockUncancelable(io);
-        var l0_count: usize = 0;
-        var l1_count: usize = 0;
-        for (self.man.segments.items) |seg| {
-            if (self.unreadable_segments.contains(seg.id)) continue;
-            if (seg.level == 0) l0_count += 1 else if (seg.level == 1) l1_count += 1;
-        }
+        const counts = self.countCompactableLocked();
         self.mu.unlock(io);
+        const l0_count, const l1_count = try counts;
 
         var target_level: u8 = 0;
         var should_submit = false;
@@ -2491,15 +2496,12 @@ pub const Engine = struct {
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
         defer input_segs.deinit(self.allocator);
         var new_seg_id: u64 = 0;
-        var l0_count: usize = 0;
 
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
 
-            for (self.man.segments.items) |seg| {
-                if (seg.level == 0 and !self.unreadable_segments.contains(seg.id)) l0_count += 1;
-            }
+            const l0_count, _ = try self.countCompactableLocked();
             if (l0_count < kL0CompactionThreshold) return;
 
             try self.collectOverlappingInputsLocked(.{ .source_level = 0, .require_source = true }, &input_segs);
@@ -2535,15 +2537,12 @@ pub const Engine = struct {
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
         defer input_segs.deinit(self.allocator);
         var new_seg_id: u64 = 0;
-        var l1_count: usize = 0;
 
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
 
-            for (self.man.segments.items) |seg| {
-                if (seg.level == 1 and !self.unreadable_segments.contains(seg.id)) l1_count += 1;
-            }
+            _, const l1_count = try self.countCompactableLocked();
             if (l1_count < kL1CompactionThreshold) return;
 
             try self.collectOverlappingInputsLocked(.{ .source_level = 1, .require_source = true }, &input_segs);
@@ -2576,6 +2575,53 @@ pub const Engine = struct {
         return if (max_level == source_level) source_level + 1 else max_level;
     }
 
+    /// Whether the points of `a` were written before those of `b`, for
+    /// segments that overlap. A compaction takes every level-0 segment
+    /// and what overlaps them, so what stays in level 0 is newer than all
+    /// higher levels. Ids tell the age only within one level: the output
+    /// of a compaction gets a higher id than a flush that ran meanwhile.
+    fn olderThan(_: void, a: manifest.SegmentMeta, b: manifest.SegmentMeta) bool {
+        return if (a.level == b.level) a.id < b.id else a.level > b.level;
+    }
+
+    /// The unreadable segments and all that overlap them, directly or
+    /// through others. Caller owns the set and MUST hold `self.mu`.
+    fn leftOutSegmentsLocked(self: *Engine) !std.AutoHashMapUnmanaged(u64, void) {
+        var set: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        errdefer set.deinit(self.allocator);
+        if (self.unreadable_segments.count() == 0) return set;
+        const segs = self.man.segments.items;
+        for (segs) |seg| {
+            if (self.unreadable_segments.contains(seg.id)) try set.put(self.allocator, seg.id, {});
+        }
+        var grown = true;
+        while (grown) {
+            grown = false;
+            for (segs) |seg| {
+                if (set.contains(seg.id)) continue;
+                for (segs) |other| {
+                    if (!set.contains(other.id) or seg.max_ts < other.min_ts or seg.min_ts > other.max_ts) continue;
+                    try set.put(self.allocator, seg.id, {});
+                    grown = true;
+                    break;
+                }
+            }
+        }
+        return set;
+    }
+
+    /// Number of level-0 and level-1 segments a compaction would take.
+    /// Caller MUST hold `self.mu`.
+    fn countCompactableLocked(self: *Engine) !struct { usize, usize } {
+        var left_out = try self.leftOutSegmentsLocked();
+        defer left_out.deinit(self.allocator);
+        var counts = [_]usize{ 0, 0 };
+        for (self.man.segments.items) |seg| {
+            if (seg.level < counts.len and !left_out.contains(seg.id)) counts[seg.level] += 1;
+        }
+        return .{ counts[0], counts[1] };
+    }
+
     /// Selection policy for `collectOverlappingInputsLocked`.
     ///
     /// `source_level` is the tier whose segments are unconditionally
@@ -2598,12 +2644,13 @@ pub const Engine = struct {
     /// (GAP-0010, generalised in P-COMP-002 to non-zero source
     /// levels). Selects every segment at `policy.source_level`, then
     /// expands the set with any HIGHER-level segment that overlaps
-    /// the chosen range. The result is sorted by segment id
-    /// ASCENDING (oldest first) so the downstream `MergeIterator`'s
-    /// same-(ts, value) tie semantics put the newer LSN's point
-    /// last, which the compactor's per-ts dedup loop then overwrites
-    /// with — net behaviour: last-write-wins under cross-segment
-    /// OoO writes, regardless of which tiers are being merged.
+    /// the chosen range. The result is sorted from the oldest to the
+    /// newest segment, the order in which the compactor resolves equal
+    /// timestamps.
+    ///
+    /// An unreadable segment stays where it is, and so does every segment
+    /// that overlaps it, directly or through others: moving one of them to
+    /// another level would change which of them is the newer one.
     ///
     /// Caller MUST hold `self.mu`.
     fn collectOverlappingInputsLocked(
@@ -2616,8 +2663,10 @@ pub const Engine = struct {
         var src_min: i64 = std.math.maxInt(i64);
         var src_max: i64 = std.math.minInt(i64);
         var src_count: usize = 0;
+        var left_out = try self.leftOutSegmentsLocked();
+        defer left_out.deinit(self.allocator);
         for (self.man.segments.items) |seg| {
-            if (seg.level == policy.source_level and !self.unreadable_segments.contains(seg.id)) {
+            if (seg.level == policy.source_level and !left_out.contains(seg.id)) {
                 try out.append(self.allocator, seg);
                 if (seg.min_ts < src_min) src_min = seg.min_ts;
                 if (seg.max_ts > src_max) src_max = seg.max_ts;
@@ -2636,21 +2685,13 @@ pub const Engine = struct {
         // no-op.
         if (src_count > 0) {
             for (self.man.segments.items) |seg| {
-                if (seg.level <= policy.source_level or self.unreadable_segments.contains(seg.id)) continue;
+                if (seg.level <= policy.source_level or left_out.contains(seg.id)) continue;
                 const overlaps = !(seg.max_ts < src_min or seg.min_ts > src_max);
                 if (overlaps) try out.append(self.allocator, seg);
             }
         }
 
-        // Sort by segment id ASCENDING so older LSNs come first.
-        // The compactor's per-(ts) dedup overwrites with later
-        // arrivals, so later (higher) segment ids win — i.e.
-        // newest-write-wins. This is the OoO reconciliation rule.
-        std.mem.sort(manifest.SegmentMeta, out.items, {}, struct {
-            fn lessThan(_: void, a: manifest.SegmentMeta, b: manifest.SegmentMeta) bool {
-                return a.id < b.id;
-            }
-        }.lessThan);
+        std.mem.sort(manifest.SegmentMeta, out.items, {}, olderThan);
     }
 
     /// Run the actual merge and commit the result to the manifest.
@@ -2875,7 +2916,10 @@ pub const Engine = struct {
 
     /// Query all points in the inclusive timestamp range
     /// `[start_ts, end_ts]` for `series_id`, returning a `MergeIterator`
-    /// that streams the points in ascending `(ts, value)` order.
+    /// that streams the points in ascending order of time, one per
+    /// timestamp. When a timestamp was written more than once, the value
+    /// written last counts. (Versions before 0.2.28 sorted the points of a
+    /// flush by value; there the highest value counts.)
     ///
     /// The iterator merges three sources: the active memtable, the
     /// flushing memtable (if any), and every overlapping on-disk
@@ -2929,6 +2973,8 @@ pub const Engine = struct {
         self.query_files.lockSharedUncancelable(io);
         defer self.query_files.unlockShared(io);
 
+        var in_flushing: []const types.Point = &.{};
+        var in_active: []const types.Point = &.{};
         const segments = blk: {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
@@ -2938,18 +2984,27 @@ pub const Engine = struct {
             // Copy the live list rather than the optional COW snapshot, whose
             // publication can lag after an allocation failure.
             const segments = try arena.dupe(manifest.SegmentMeta, self.man.segments.items);
-            try queryMemtable(arena, self.active_mem.load(.acquire), series_id, start_ts, end_ts, merge_it, &points_added);
             if (self.flushing_mem) |fm| {
-                try queryMemtable(arena, fm, series_id, start_ts, end_ts, merge_it, &points_added);
+                in_flushing = try queryMemtable(arena, fm, series_id, start_ts, end_ts);
             }
+            in_active = try queryMemtable(arena, self.active_mem.load(.acquire), series_id, start_ts, end_ts);
             break :blk segments;
         };
+        std.mem.sort(manifest.SegmentMeta, segments, {}, olderThan);
 
         // Decode without engine.mu. Concurrent queries share the lease;
         // appends and manifest publication can still make progress.
         for (segments) |seg| {
             if (seg.min_ts > end_ts or seg.max_ts < start_ts) continue;
             try self.querySegment(arena, io, seg, series_id, start_ts, end_ts, merge_it, &points_added);
+        }
+        // The merge takes its sources from the oldest to the newest.
+        for ([_][]const types.Point{ in_flushing, in_active }) |points| {
+            if (points.len == 0) continue;
+            points_added += points.len;
+            const slice_it = try arena.create(iterator.SliceIterator);
+            slice_it.* = .{ .slice = points };
+            try merge_it.addIterator(slice_it.iterator());
         }
 
         // Counters are atomic (P-LOCK-005 partial); no lock needed.
@@ -2959,9 +3014,8 @@ pub const Engine = struct {
         return merge_it;
     }
 
-    /// Drain points for `series_id` in `[start_ts, end_ts]` from a
-    /// memtable into `merge_it`. Allocates the filtered slice on the
-    /// supplied arena.
+    /// The points for `series_id` in `[start_ts, end_ts]` of a memtable,
+    /// allocated on the supplied arena.
     ///
     /// P-LOCK-005: the memtable's `copySortedPoints` takes the
     /// relevant shard mutex internally, lazy-sorts the per-series
@@ -2975,13 +3029,10 @@ pub const Engine = struct {
         series_id: types.SeriesId,
         start_ts: i64,
         end_ts: i64,
-        merge_it: *iterator.MergeIterator,
-        points_added: *u64,
-    ) !void {
+    ) ![]const types.Point {
         var sorted_buf = std.ArrayListUnmanaged(types.Point).empty;
         // sorted_buf lives in arena memory; no explicit deinit.
         try mem.copySortedPoints(series_id, arena, &sorted_buf);
-        if (sorted_buf.items.len == 0) return;
 
         var filtered_pts = std.ArrayListUnmanaged(types.Point).empty;
         for (sorted_buf.items) |pt| {
@@ -2989,12 +3040,7 @@ pub const Engine = struct {
                 try filtered_pts.append(arena, pt);
             }
         }
-        if (filtered_pts.items.len == 0) return;
-
-        points_added.* += filtered_pts.items.len;
-        var slice_it = try arena.create(iterator.SliceIterator);
-        slice_it.* = .{ .slice = try filtered_pts.toOwnedSlice(arena) };
-        try merge_it.addIterator(slice_it.iterator());
+        return filtered_pts.toOwnedSlice(arena);
     }
 
     /// Open `seg` from disk and append any overlapping blocks for
@@ -3063,9 +3109,9 @@ pub const Engine = struct {
             const pts = block.decodePoints(arena) catch |err| pts: {
                 if (err != error.LegacyTimestampMismatch or self.config.legacy_timestamps == .fail) return err;
                 const raw = try block.decodePointsAsWritten(arena);
-                std.sort.pdq(types.Point, raw, {}, struct {
+                std.sort.block(types.Point, raw, {}, struct {
                     fn lessThan(_: void, a: types.Point, b: types.Point) bool {
-                        return if (a.ts == b.ts) a.value < b.value else a.ts < b.ts;
+                        return a.ts < b.ts;
                     }
                 }.lessThan);
                 _ = self.counters.legacy_blocks_as_decoded.fetchAdd(1, .release);

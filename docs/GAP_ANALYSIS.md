@@ -118,8 +118,9 @@ of leaving them stranded. Two modes:
 - **Permissive (default, `allow_cross_segment_ooo = true`):**
   `appendPoints` accepts late points; the resulting overlapping
   segment is folded back into time order by the next compaction
-  pass. Same-timestamp collisions resolve last-write-wins via the
-  MergeIterator tie-break + per-ts dedup pipeline.
+  pass. Same-timestamp collisions resolve last-write-wins:
+  `MergeIterator` takes its sources from the oldest to the newest and
+  returns the newest point per timestamp, in queries and compaction.
 - **Strict (opt-in, `allow_cross_segment_ooo = false`):**
   `appendPoints` returns `error.OutOfOrderTimestamp` when any
   input ts is less than the running per-series watermark. No
