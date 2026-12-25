@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Engine.init` starts an empty store only when both manifest slots and all segment files are missing, and returns `ManifestMissing` for segment files without a manifest. A slot that cannot be read fails the open. When one slot is damaged the other is used, `StatsSnapshot.manifest_fallbacks` is 1 and `lastBackgroundError` returns the cause (SONNY-8466).
 - Queries return one point per timestamp, the one written last, whatever its value and whether it is in memory or in a segment. Compaction and WAL replay keep to the same rule. Where an earlier version wrote several points of one timestamp in one flush, the highest value counts (SONNY-8466).
 - Segment readers in use by a query keep their address while the reader cache changes (SONNY-8466).
+- `backup.snapshot` copies one consistent state of an engine in use, with every point appended before the call, and syncs the files and the directory. `Engine.holdFiles` and `releaseFiles` give the same to callers that copy the files themselves (SONNY-8466).
+- `backup.restore` returns `InvalidBackupSource` for a directory without a manifest or with a damaged manifest slot. `backup.restoreWithKey` restores an encrypted store (SONNY-8466).
 - Compaction leaves segments that overlap an unreadable one where they are (SONNY-8466).
 - New segments never take the id of an existing file (SONNY-8466).
 

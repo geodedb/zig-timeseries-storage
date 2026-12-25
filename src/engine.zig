@@ -859,6 +859,10 @@ pub const Engine = struct {
     /// at rotation are exactly those in the rotated memtable. Taken after
     /// `mu`; never take `mu` while holding it.
     append_gate: std.Io.RwLock = .init,
+    /// Taken shared by whatever publishes a manifest, trims the WAL or
+    /// deletes segment files, and exclusively by `holdFiles`. Taken before
+    /// `query_files` and `mu`.
+    files_gate: std.Io.RwLock = .init,
     /// One lock per memtable shard, held from the WAL record of an append
     /// to its insert: a series has its points in memory in the order of
     /// their records, so a replay finds the same newest value. Taken after
@@ -2234,6 +2238,9 @@ pub const Engine = struct {
             .level = 0,
             .point_count = flushed_points,
         };
+        self.files_gate.lockSharedUncancelable(io);
+        var gate_held = true;
+        defer if (gate_held) self.files_gate.unlockShared(io);
         publishing = true;
         try self.man.writeSlotAndPublish(io, &self.mu, .{
             .add_segments = (&new_seg)[0..1],
@@ -2287,6 +2294,9 @@ pub const Engine = struct {
                 self.mu.unlock(io);
             },
         };
+
+        self.files_gate.unlockShared(io);
+        gate_held = false;
 
         self.triggerCompaction() catch |err| {
             // A failed compaction trigger is not fatal — the flush
@@ -2788,6 +2798,8 @@ pub const Engine = struct {
             .level = out_level,
             .point_count = out_points,
         };
+        self.files_gate.lockSharedUncancelable(io);
+        defer self.files_gate.unlockShared(io);
         try self.man.writeSlotAndPublish(io, &self.mu, .{
             .remove_ids = in_seg_ids,
             .add_segments = (&new_seg)[0..1],
@@ -2877,6 +2889,8 @@ pub const Engine = struct {
         // current segment list inside publish_mu and applies the
         // delta against the latest published state, so a concurrent
         // flush publish that just added a new segment is preserved.
+        self.files_gate.lockSharedUncancelable(io);
+        defer self.files_gate.unlockShared(io);
         try self.man.writeSlotAndPublish(io, &self.mu, .{
             .remove_ids = doomed_ids.items,
         });
@@ -3125,6 +3139,29 @@ pub const Engine = struct {
         }
     }
 
+    /// Keep the files of the store consistent with each other until
+    /// `releaseFiles`: no manifest is published, no WAL record trimmed and
+    /// no segment file deleted. A copy of the directory made meanwhile has
+    /// every point appended before the call. `backup.snapshot` does this
+    /// itself; a caller with a copy of its own needs the pair.
+    ///
+    /// Appends and queries go on. The WAL grows at its end, so copy it only
+    /// as far as it reaches when the copy begins (`std.Io.Dir.copyFile`
+    /// expects a file that does not grow). The copy may end in a partial
+    /// record, which the next open drops. A file
+    /// that no manifest lists may be a segment still being written.
+    /// Flushes and compactions wait, and with them, once the memtables are
+    /// full, appends: keep the hold short. The holder must not call
+    /// `flush`, `sync`, `compactAll`, `pruneExpired` or `deinit`.
+    pub fn holdFiles(self: *Engine) void {
+        self.files_gate.lockUncancelable(self.io);
+    }
+
+    /// End a `holdFiles`.
+    pub fn releaseFiles(self: *Engine) void {
+        self.files_gate.unlock(self.io);
+    }
+
     /// Force the WAL and manifest to durable storage (fsync the WAL,
     /// re-write the manifest to its current dual-file slot).
     ///
@@ -3143,6 +3180,8 @@ pub const Engine = struct {
         // WAL sync is internally serialised via the WAL's own
         // mutex; no need to hold engine.mu around it.
         try self.wal.sync();
+        self.files_gate.lockSharedUncancelable(io);
+        defer self.files_gate.unlockShared(io);
         // Persist the current manifest state via writeSlotAndPublish
         // with an empty delta. publish_mu inside writeSlotAndPublish
         // serialises us against concurrent flush + compact publishes

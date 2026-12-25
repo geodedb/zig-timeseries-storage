@@ -11,7 +11,8 @@
 //!                                    manifest, every segment file,
 //!                                    the WAL, and the identity file
 //!                                    into `dest`. fsyncs `dest`.
-//!   - `restore(gpa, src, dest)`    — validate `src` looks like a
+//!   - `restore(gpa, src, dest)` and
+//!     `restoreWithKey(...)`        — validate `src` looks like a
 //!                                    timeseries-storage directory
 //!                                    (manifest open, segment magic
 //!                                    bytes, identity file present),
@@ -29,12 +30,15 @@ const Allocator = std.mem.Allocator;
 const engine_mod = @import("engine.zig");
 const manifest = @import("manifest.zig");
 const segment = @import("segment.zig");
+const wal_manager = @import("wal_manager.zig");
+const fs_sync = @import("fs_sync.zig");
+const fs_perm = @import("fs_perm.zig");
 
 /// Errors specific to backup/restore. Generic allocator and file
 /// system errors stay on the inferred error set.
 pub const BackupError = error{
     /// `restore` was pointed at a directory that does not look like
-    /// a timeseries-storage data directory.
+    /// a complete timeseries-storage data directory.
     InvalidBackupSource,
 };
 
@@ -49,55 +53,103 @@ pub fn checkpoint(engine: *engine_mod.Engine) !void {
     try engine.sync();
 }
 
-/// Quiesce the engine and copy every persistent artefact to
-/// `dest_dir`. `dest_dir` is created if it does not exist; it must
-/// not already contain a `manifest.a` or `manifest.b` (we refuse to
-/// overwrite an existing data directory).
+/// Copy every persistent artefact to `dest_dir`: one consistent state
+/// with every point appended before the call. The engine may stay in use;
+/// flushes, compactions and WAL trimming wait for the copy
+/// (`Engine.holdFiles`). `dest_dir` is created if it does not exist; it
+/// must not already hold a store (we refuse to overwrite one).
 ///
 /// Files copied (whichever are present on disk):
 ///   * `manifest.a`, `manifest.b`     — engine manifest slots
 ///   * `ts.uuid`                      — engine identity file
-///   * `ts.wal`                       — write-ahead log
+///   * `ts.wal`, `ts.wal.ckpt`        — write-ahead log
 ///   * `<id>.tsseg` for every segment in the manifest
 ///
-/// Every copied file is fsync'd via the atomic-file path; the
-/// destination directory itself is fsync'd before return.
+/// The files, then the destination directory are fsync'd before return.
+/// The manifest comes last, so an interrupted copy is no valid backup.
 pub fn snapshot(gpa: Allocator, engine: *engine_mod.Engine, dest_dir: []const u8) !void {
     try checkpoint(engine);
 
     const io = Io.Threaded.global_single_threaded.io();
-
-    // Create the destination directory (no-op if it already exists).
     try Io.Dir.cwd().createDirPath(io, dest_dir);
-
-    var src = try Io.Dir.cwd().openDir(io, engine.config.data_dir, .{ .iterate = true });
+    var src = try Io.Dir.cwd().openDir(io, engine.config.data_dir, .{});
     defer src.close(io);
-
     var dst = try Io.Dir.cwd().openDir(io, dest_dir, .{});
     defer dst.close(io);
+    try refuseStore(io, dst);
 
-    // Refuse to clobber an existing data directory. We check both
-    // manifest slots because a torn write may have left only one of
-    // them present.
-    if (dirHasFile(io, dst, "manifest.a") or dirHasFile(io, dst, "manifest.b")) {
+    engine.holdFiles();
+    defer engine.releaseFiles();
+    // The list changes only when a manifest is published.
+    for (engine.man.segments.items) |seg| {
+        const name = try std.fmt.allocPrint(gpa, "{d}.tsseg", .{seg.id});
+        defer gpa.free(name);
+        try copyDurably(io, src, dst, name);
+    }
+    for (STORE_FILES) |name| {
+        src.access(io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        try copyDurably(io, src, dst, name);
+    }
+    try syncDirAndParent(gpa, dst, dest_dir);
+}
+
+/// The files of a store besides its segments, in the order of copying:
+/// the manifest makes a directory a store, so it comes last.
+const STORE_FILES = [_][]const u8{ wal_manager.TS_IDENTITY_FILE, wal_manager.WAL_FILE ++ ".ckpt", wal_manager.WAL_FILE } ++ MANIFEST_SLOTS;
+const MANIFEST_SLOTS = [_][]const u8{ "manifest.a", "manifest.b" };
+
+fn isManifestSlot(name: []const u8) bool {
+    for (MANIFEST_SLOTS) |slot| {
+        if (std.mem.eql(u8, name, slot)) return true;
+    }
+    return false;
+}
+
+/// `error.PathAlreadyExists` when `dir` has a file of a store. Both
+/// manifest slots count, as a torn write may have left only one of them.
+fn refuseStore(io: Io, dir: Io.Dir) !void {
+    for (STORE_FILES) |name| {
+        dir.access(io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
         return error.PathAlreadyExists;
     }
+}
 
-    var iter = src.iterate();
-    while (try iter.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        // Copy the file. We allocate a NUL-terminated dupe so the
-        // dest path can be reused after the loop body.
-        const name = try gpa.dupe(u8, entry.name);
-        defer gpa.free(name);
-        try src.copyFile(name, dst, name, io, .{});
+/// Copy the file as long as it is now (the WAL may grow meanwhile) and
+/// fsync the copy.
+fn copyDurably(io: Io, src: Io.Dir, dst: Io.Dir, name: []const u8) !void {
+    const from = try src.openFile(io, name, .{});
+    defer from.close(io);
+    const to = try dst.createFile(io, name, .{ .permissions = fs_perm.ownerOnlyMode(0o600) });
+    defer to.close(io);
+    const size = try from.length(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < size) {
+        const want: usize = @intCast(@min(buf.len, size - offset));
+        const n = try from.readPositionalAll(io, buf[0..want], offset);
+        if (n != want) return error.UnexpectedEOF;
+        try to.writePositionalAll(io, buf[0..n], offset);
+        offset += n;
     }
+    try to.sync(io);
+}
 
-    // Note: every file is copied via the atomic file path
-    // (createFileAtomic + link), which performs the rename + fsync
-    // pair before returning. We rely on those per-file durability
-    // guarantees; std.Io.Dir does not expose a directory-handle
-    // sync API in 0.16.
+/// fsync `dir` and the directory that holds it, which may just have got
+/// its entry.
+fn syncDirAndParent(gpa: Allocator, dir: Io.Dir, path: []const u8) !void {
+    try fs_sync.syncDir(dir);
+    const io = Io.Threaded.global_single_threaded.io();
+    const parent_path = try std.fs.path.join(gpa, &.{ path, ".." });
+    defer gpa.free(parent_path);
+    var parent = try Io.Dir.cwd().openDir(io, parent_path, .{});
+    defer parent.close(io);
+    try fs_sync.syncDir(parent);
 }
 
 /// Verify `src_dir` and copy its contents into `dest_dir`.
@@ -109,14 +161,29 @@ pub fn snapshot(gpa: Allocator, engine: *engine_mod.Engine, dest_dir: []const u8
 /// function returns an error before any data is copied into
 /// `dest_dir`.
 ///
-/// `dest_dir` must NOT already contain a manifest slot — same
-/// "refuse to clobber" guarantee as `snapshot`.
+/// A directory without a manifest is no backup, and neither is one with
+/// a damaged manifest slot: the other slot may be older than the trimmed
+/// WAL. Both return `error.InvalidBackupSource`.
+///
+/// `dest_dir` must NOT already contain a store — same "refuse to
+/// clobber" guarantee as `snapshot`. For an encrypted store use
+/// `restoreWithKey`.
 pub fn restore(gpa: Allocator, src_dir: []const u8, dest_dir: []const u8) !void {
+    return restoreWithKey(gpa, src_dir, dest_dir, null);
+}
+
+/// `restore` for a store with an encryption key: the manifest is read
+/// with `key`. The files stay encrypted.
+pub fn restoreWithKey(gpa: Allocator, src_dir: []const u8, dest_dir: []const u8, key: ?[32]u8) !void {
     const io = Io.Threaded.global_single_threaded.io();
 
     // Step 1: load the manifest from `src_dir` to prove integrity.
-    var src_manifest = try manifest.Manifest.init(gpa, src_dir);
+    var src_manifest = manifest.Manifest.initWithEncryption(gpa, src_dir, key) catch |err| switch (err) {
+        error.ManifestMissing => return error.InvalidBackupSource,
+        else => return err,
+    };
     defer src_manifest.deinit();
+    if (src_manifest.is_new or src_manifest.fallback_error != null) return error.InvalidBackupSource;
 
     // Step 2: confirm every referenced segment file exists with the
     // right magic.
@@ -143,31 +210,19 @@ pub fn restore(gpa: Allocator, src_dir: []const u8, dest_dir: []const u8) !void 
     var dst = try Io.Dir.cwd().openDir(io, dest_dir, .{});
     defer dst.close(io);
 
-    if (dirHasFile(io, dst, "manifest.a") or dirHasFile(io, dst, "manifest.b")) {
-        return error.PathAlreadyExists;
+    try refuseStore(io, dst);
+
+    for ([_]bool{ false, true }) |slots| {
+        var iter = src.iterate();
+        while (try iter.next(io)) |entry| {
+            if (entry.kind != .file or isManifestSlot(entry.name) != slots) continue;
+            // The name lives in the iterator's buffer.
+            const name = try gpa.dupe(u8, entry.name);
+            defer gpa.free(name);
+            try copyDurably(io, src, dst, name);
+        }
     }
-
-    var iter = src.iterate();
-    while (try iter.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        const name = try gpa.dupe(u8, entry.name);
-        defer gpa.free(name);
-        try src.copyFile(name, dst, name, io, .{});
-    }
-
-    // Same durability note as `snapshot` — per-file atomic copies
-    // already issued their fsyncs; std.Io.Dir does not expose a
-    // directory-handle sync API in 0.16.
-}
-
-/// True iff `dir` contains a regular file at `name`. Any error other
-/// than `FileNotFound` is mapped to `false` — callers use this for
-/// the cheap "is this slot taken" check, not for control flow that
-/// needs to discriminate I/O failure from absence.
-fn dirHasFile(io: Io, dir: Io.Dir, name: []const u8) bool {
-    const f = dir.openFile(io, name, .{}) catch return false;
-    f.close(io);
-    return true;
+    try syncDirAndParent(gpa, dst, dest_dir);
 }
 
 // ---------------------------------------------------------------------------

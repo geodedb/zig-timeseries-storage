@@ -92,6 +92,7 @@ test {
     _ = @import("encrypted_query_test.zig");
     _ = @import("store_open_test.zig");
     _ = @import("newest_wins_test.zig");
+    _ = @import("backup_consistency_test.zig");
 }
 
 test "root: named error sets are reachable and well-formed" {
