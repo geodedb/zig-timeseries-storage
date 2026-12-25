@@ -130,8 +130,8 @@ pub const Compactor = struct {
     allocator: Allocator,
     pool: *thread_pool.ThreadPool,
     target_block_points: usize = DEFAULT_TARGET_BLOCK_POINTS,
-    /// Index of the input whose block could not be decoded, set when a
-    /// compaction fails for that reason. Repeating it fails again.
+    /// Index of the input that is damaged or could not be decoded, set
+    /// when a compaction fails for that reason. Repeating it fails again.
     unreadable_input: ?usize = null,
 
     pub fn init(allocator: Allocator, pool: *thread_pool.ThreadPool) Compactor {
@@ -174,7 +174,11 @@ pub const Compactor = struct {
         try readers.ensureTotalCapacity(self.allocator, input_paths.len);
         for (input_paths, 0..) |path, i| {
             const in_enc: ?segment.EncryptionContext = if (encryption) |e| e.inputs[i] else null;
-            readers.appendAssumeCapacity(try segment.SegmentReader.initWithEncryption(self.allocator, path, in_enc));
+            const reader = segment.SegmentReader.initWithEncryption(self.allocator, path, in_enc) catch |err| {
+                self.noteUnreadable(i, err);
+                return err;
+            };
+            readers.appendAssumeCapacity(reader);
         }
 
         // Map SeriesId -> list of BlockInfo. Each entry retains its
@@ -191,7 +195,10 @@ pub const Compactor = struct {
 
         for (readers.items, 0..) |*r, i| {
             var block_it = r.iterator();
-            while (try block_it.next()) |blk| {
+            while (block_it.next() catch |err| {
+                self.noteUnreadable(i, err);
+                return err;
+            }) |blk| {
                 const gop = try series_blocks.getOrPut(blk.header.series_id);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = std.ArrayList(BlockInfo).empty;
@@ -215,6 +222,24 @@ pub const Compactor = struct {
         try writer.sync();
 
         return total_points;
+    }
+
+    /// Remember the input when `err` comes from its content, which a
+    /// repetition finds again, and not from the system.
+    fn noteUnreadable(self: *Compactor, input: usize, err: anyerror) void {
+        switch (err) {
+            error.LegacyTimestampMismatch,
+            error.BlockCorrupted,
+            error.BlockTooLarge,
+            error.EndOfStream,
+            error.UnexpectedEOF,
+            error.DecryptionFailed,
+            error.UnexpectedPlaintextSegment,
+            error.InvalidMagic,
+            error.InvalidFile,
+            => self.unreadable_input = input,
+            else => {},
+        }
     }
 
     /// Stream-compact one series. Allocates one `BlockStreamIterator`
@@ -306,15 +331,7 @@ pub const Compactor = struct {
 
         for (stream_iters.items) |si| {
             const err = si.failed orelse continue;
-            switch (err) {
-                error.LegacyTimestampMismatch,
-                error.BlockCorrupted,
-                error.BlockTooLarge,
-                error.EndOfStream,
-                error.DecryptionFailed,
-                => self.unreadable_input = si.blocks[0].file_index,
-                else => {},
-            }
+            self.noteUnreadable(si.blocks[0].file_index, err);
             return err;
         }
 

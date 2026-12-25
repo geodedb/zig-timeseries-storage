@@ -172,3 +172,34 @@ test "open: two slots with the same counter" {
     defer m.deinit();
     try testing.expectEqual(@as(usize, 1), m.segments.items.len);
 }
+
+test "compaction: a damaged segment stays, whatever the damage" {
+    const Damage = enum { footer, block_length, cut, magic };
+    for (std.enums.values(Damage)) |damage| {
+        var s: Store = undefined;
+        try s.init(3);
+        defer s.deinit();
+        const good = try s.read("1.tsseg");
+        defer testing.allocator.free(good);
+        var eng = try s.open();
+        defer eng.deinit();
+        switch (damage) {
+            .footer => {
+                good[good.len - 1] ^= 0xff;
+                good[good.len - 25] ^= 0xff;
+            },
+            .block_length => good[segment.SEGMENT_MAGIC.len + 86] ^= 0xff,
+            .cut => {},
+            .magic => good[0] ^= 0xff,
+        }
+        const len = if (damage == .cut) segment.SEGMENT_MAGIC.len + 95 else good.len;
+        try s.tmp.dir.writeFile(io, .{ .sub_path = "1.tsseg", .data = good[0..len] });
+
+        try eng.compactAll();
+        try testing.expect(eng.lastBackgroundError() != null);
+        try testing.expectEqual(2, eng.man.segments.items.len);
+        const after = try s.read("1.tsseg");
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, good[0..len], after);
+    }
+}

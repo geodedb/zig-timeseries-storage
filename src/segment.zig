@@ -292,6 +292,135 @@ pub const Footer = struct {
     }
 };
 
+/// The blocks of a segment file as found by following their headers from
+/// the start, for a file whose footer is missing or cannot be used.
+pub const Layout = struct {
+    /// Sorted by `series_id`, as in a footer.
+    entries: []FooterEntry,
+    /// End of the last block. Whatever follows is no block.
+    data_end: u64,
+    /// The blocks of some series are not consecutive, so no footer can
+    /// describe them.
+    interleaved: bool,
+
+    /// Stops at the first header that cannot be one, and with `verify`,
+    /// which reads the payloads, at the first plaintext block whose CRC32C
+    /// is wrong. (An encrypted block can only be checked with its key.)
+    pub fn scan(allocator: Allocator, io: std.Io, file: std.Io.File, file_size: u64, format: SegmentFormat, verify: bool) !Layout {
+        var index: std.AutoHashMapUnmanaged(types.SeriesId, FooterEntry) = .empty;
+        defer index.deinit(allocator);
+        var payload: std.ArrayListUnmanaged(u8) = .empty;
+        defer payload.deinit(allocator);
+        var last_series: ?types.SeriesId = null;
+        var interleaved = false;
+        const prefix_size: u64 = BlockHeader.encoded_size +
+            @as(u64, if (format.encrypted) ENCRYPTION_NONCE_SIZE + ENCRYPTION_TAG_SIZE else 0);
+
+        var offset: u64 = SEGMENT_MAGIC.len;
+        while (file_size - offset >= prefix_size) {
+            var buf: [BlockHeader.encoded_size]u8 = undefined;
+            if (try file.readPositionalAll(io, &buf, offset) != buf.len) return error.UnexpectedEOF;
+            const header = BlockHeader.deserialize(&buf);
+            // A footer can look like a header.
+            const rest = file_size - offset;
+            const footer_size = footerSize(index.count());
+            const count = std.mem.readInt(u32, buf[0..4], .little);
+            if (rest == footer_size or (rest < footer_size and (count == index.count() or count == 0))) {
+                const entries = try sortedEntries(allocator, &index);
+                defer allocator.free(entries);
+                if (try isFooterPart(allocator, io, file, file_size, entries, offset)) break;
+            }
+            if (header.data_len > limits.MAX_BLOCK_DATA_LEN) break;
+            if (header.stats.count == 0 or header.stats.count > limits.MAX_POINTS_PER_BLOCK_ABSOLUTE) break;
+            if (header.stats.min_ts > header.stats.max_ts) break;
+            if (header.data_len > file_size - offset - prefix_size) break;
+            if (verify and !format.encrypted) {
+                try payload.resize(allocator, header.data_len);
+                if (try file.readPositionalAll(io, payload.items, offset + prefix_size) != header.data_len) return error.UnexpectedEOF;
+                var hasher = Crc32C.init();
+                hasher.update(buf[0..BlockHeader.body_size]);
+                hasher.update(payload.items);
+                if (hasher.final() != header.crc32c) break;
+            }
+            const gop = try index.getOrPut(allocator, header.series_id);
+            if (gop.found_existing) {
+                gop.value_ptr.block_count += 1;
+                if (last_series != header.series_id) interleaved = true;
+            } else {
+                gop.value_ptr.* = .{ .series_id = header.series_id, .first_block_offset = offset, .block_count = 1 };
+            }
+            last_series = header.series_id;
+            offset += prefix_size + header.data_len;
+        }
+        return .{ .entries = try sortedEntries(allocator, &index), .data_end = offset, .interleaved = interleaved };
+    }
+
+    pub fn deinit(self: *Layout, allocator: Allocator) void {
+        allocator.free(self.entries);
+    }
+
+    /// Whether everything after the blocks is a footer for exactly these
+    /// blocks, of which a part may be missing: cut off, or zero where a
+    /// page did not reach the disk. With an intact tail that points to the
+    /// end of the blocks, the rest may have any content.
+    pub fn endsInFooter(self: *const Layout, allocator: Allocator, io: std.Io, file: std.Io.File, file_size: u64) !bool {
+        return isFooterPart(allocator, io, file, file_size, self.entries, self.data_end);
+    }
+};
+
+fn isFooterPart(allocator: Allocator, io: std.Io, file: std.Io.File, file_size: u64, entries: []const FooterEntry, offset: u64) !bool {
+    const len = file_size - offset;
+    if (entries.len == 0 or len > footerSize(entries.len)) return len == 0;
+    const footer = try encodeFooter(allocator, entries, offset);
+    defer allocator.free(footer);
+    const found = try allocator.alloc(u8, @intCast(len));
+    defer allocator.free(found);
+    if (try file.readPositionalAll(io, found, offset) != found.len) return error.UnexpectedEOF;
+    const tail = footer.len - FOOTER_TAIL_SIZE;
+    if (found.len == footer.len and std.mem.eql(u8, found[tail..], footer[tail..])) return true;
+    for (found, footer[0..found.len]) |a, b| {
+        if (a != b and a != 0) return false;
+    }
+    return true;
+}
+
+fn footerSize(entry_count: usize) usize {
+    return 4 + entry_count * FooterEntry.encoded_size + 4 + FOOTER_TAIL_SIZE;
+}
+
+fn sortedEntries(allocator: Allocator, index: *const std.AutoHashMapUnmanaged(types.SeriesId, FooterEntry)) ![]FooterEntry {
+    const entries = try allocator.alloc(FooterEntry, index.count());
+    var it = index.valueIterator();
+    for (entries) |*e| e.* = it.next().?.*;
+    std.mem.sort(FooterEntry, entries, {}, struct {
+        fn lessThan(_: void, a: FooterEntry, b: FooterEntry) bool {
+            return a.series_id < b.series_id;
+        }
+    }.lessThan);
+    return entries;
+}
+
+/// The footer for `entries` (sorted by `series_id`), written at
+/// `footer_offset`:
+///   [entry_count u32 LE][entry_count × FooterEntry][crc32c u32 LE]
+///   [FOOTER_OFFSET u64 LE][FOOTER_MAGIC u64 LE]
+/// The CRC32C covers everything before it. Owned by the caller.
+pub fn encodeFooter(allocator: Allocator, entries: []const FooterEntry, footer_offset: u64) ![]u8 {
+    const buf = try allocator.alloc(u8, footerSize(entries.len));
+    std.mem.writeInt(u32, buf[0..4], @intCast(entries.len), .little);
+    var pos: usize = 4;
+    for (entries) |e| {
+        e.serialize(buf[pos..][0..FooterEntry.encoded_size]);
+        pos += FooterEntry.encoded_size;
+    }
+    var hasher = Crc32C.init();
+    hasher.update(buf[0..pos]);
+    std.mem.writeInt(u32, buf[pos..][0..4], hasher.final(), .little);
+    std.mem.writeInt(u64, buf[pos + 4 ..][0..8], footer_offset, .little);
+    std.mem.writeInt(u64, buf[pos + 12 ..][0..8], FOOTER_MAGIC, .little);
+    return buf;
+}
+
 /// Upper bound on the number of footer entries we are willing to
 /// allocate from a tampered footer. One entry per series; we cap at
 /// 16 million which is several orders of magnitude above any sane
@@ -548,64 +677,12 @@ pub const SegmentWriter = struct {
         if (self.footer_written) return;
         if (self.series_index.count() == 0 or self.interleaved) return;
 
-        const entry_count = self.series_index.count();
-        // Sort the entries ascending by series_id so the reader can
-        // binary-search. The intermediate array is allocator-owned and
-        // freed before `sync` returns.
-        const entries = try self.allocator.alloc(FooterEntry, entry_count);
+        const entries = try sortedEntries(self.allocator, &self.series_index);
         defer self.allocator.free(entries);
-
-        var idx: usize = 0;
-        var map_it = self.series_index.iterator();
-        while (map_it.next()) |kv| {
-            entries[idx] = kv.value_ptr.*;
-            idx += 1;
-        }
-        std.debug.assert(idx == entry_count);
-
-        std.mem.sort(FooterEntry, entries, {}, struct {
-            fn lessThan(_: void, a: FooterEntry, b: FooterEntry) bool {
-                return a.series_id < b.series_id;
-            }
-        }.lessThan);
-
-        // The footer's starting offset on disk is our current write
-        // cursor — the very next byte we are about to emit becomes the
-        // first byte of the FOOTER_BODY.
-        const footer_offset: u64 = self.current_offset;
-
-        // Build the body in a single contiguous buffer so we can CRC
-        // it without a streaming hasher juggling chunks. Layout:
-        //   [entry_count u32 LE][entry_count × FooterEntry][crc32c u32 LE]
-        const body_bytes: usize = 4 + @as(usize, entry_count) * FooterEntry.encoded_size + 4;
-        const body = try self.allocator.alloc(u8, body_bytes);
-        defer self.allocator.free(body);
-
-        std.mem.writeInt(u32, body[0..4], @intCast(entry_count), .little);
-        var pos: usize = 4;
-        for (entries) |e| {
-            e.serialize(body[pos..][0..FooterEntry.encoded_size]);
-            pos += FooterEntry.encoded_size;
-        }
-        // CRC32C covers everything except the trailing CRC field
-        // itself — i.e. [entry_count .. last entry], matching the spec
-        // in the type-level doc on `Footer`.
-        var hasher = Crc32C.init();
-        hasher.update(body[0..pos]);
-        const crc = hasher.final();
-        std.mem.writeInt(u32, body[pos..][0..4], crc, .little);
-        pos += 4;
-        std.debug.assert(pos == body_bytes);
-
-        try self.file.writeStreamingAll(self.io_ctx, body);
-        self.current_offset += body_bytes;
-
-        // Trailing tail: [FOOTER_OFFSET u64 LE][FOOTER_MAGIC u64 LE].
-        var tail: [FOOTER_TAIL_SIZE]u8 = undefined;
-        std.mem.writeInt(u64, tail[0..8], footer_offset, .little);
-        std.mem.writeInt(u64, tail[8..16], FOOTER_MAGIC, .little);
-        try self.file.writeStreamingAll(self.io_ctx, &tail);
-        self.current_offset += FOOTER_TAIL_SIZE;
+        const footer = try encodeFooter(self.allocator, entries, self.current_offset);
+        defer self.allocator.free(footer);
+        try self.file.writeStreamingAll(self.io_ctx, footer);
+        self.current_offset += footer.len;
 
         self.footer_written = true;
     }
@@ -845,8 +922,9 @@ pub const SegmentReader = struct {
         // `FOOTER_MAGIC`. We do this BEFORE returning so the iterator
         // can rely on `data_end_offset` from the very first call. On
         // any parse failure (corrupt CRC, truncated body, etc.) we
-        // treat the segment as un-indexed — the file remains fully
-        // readable via the existing block-iterator path.
+        // treat the segment as un-indexed. Where the blocks end is then
+        // found by following them; if what is left there is no footer,
+        // the iterator reaches it and reports the damage.
         var footer_opt: ?Footer = null;
         var data_end_offset: u64 = file_size;
         if (file_size >= SEGMENT_MAGIC.len + FOOTER_TAIL_SIZE) {
@@ -858,6 +936,11 @@ pub const SegmentReader = struct {
                 footer_opt = loaded.footer;
                 data_end_offset = loaded.footer_offset;
             }
+        }
+        if (footer_opt == null) {
+            var layout = try Layout.scan(allocator, io, file, file_size, format, false);
+            defer layout.deinit(allocator);
+            if (try layout.endsInFooter(allocator, io, file, file_size)) data_end_offset = layout.data_end;
         }
 
         return SegmentReader{
@@ -880,7 +963,7 @@ pub const SegmentReader = struct {
     }
 
     /// Result of a successful footer parse — used internally by `init`.
-    const LoadedFooter = struct {
+    pub const LoadedFooter = struct {
         footer: Footer,
         footer_offset: u64,
     };
@@ -894,7 +977,7 @@ pub const SegmentReader = struct {
     ///   * `entry_count` exceeds `FOOTER_MAX_ENTRIES`.
     /// In every failure mode the segment is treated as un-indexed and
     /// the reader falls back to the existing block-iterator path.
-    fn loadFooter(
+    pub fn loadFooter(
         allocator: Allocator,
         io: std.Io,
         file: std.Io.File,
