@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New segments use the magics TSSEG004 (plaintext) and TSSEG005 (encrypted) with a block encoding that represents every 64-bit timestamp. TSSEG002 and TSSEG003 segments stay readable; earlier versions refuse the new files. Blocks whose timestamps contradict their header return `LegacyTimestampMismatch` or `BlockCorrupted` (SONNY-8466).
 - Timestamps in TSSEG001 to TSSEG003 blocks are restored where only one solution exists. Compaction leaves out a segment it cannot decode and merges the others. `EngineConfig.legacy_timestamps = .as_decoded` returns unrepairable points as decoded, counted in `StatsSnapshot.legacy_blocks_as_decoded` (SONNY-8466).
 - `flush` returns `FlushFailed` when a segment could not be written, and `appendPoints` returns it when no memtable has room left. The points stay readable and the flush can be retried (SONNY-8466).
+- `Engine.init` starts an empty store only when both manifest slots and all segment files are missing, and returns `ManifestMissing` for segment files without a manifest. A slot that cannot be read fails the open. When one slot is damaged the other is used, `StatsSnapshot.manifest_fallbacks` is 1 and `lastBackgroundError` returns the cause (SONNY-8466).
+- New segments never take the id of an existing file (SONNY-8466).
 
 ### Fixed
 

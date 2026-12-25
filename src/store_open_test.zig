@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2024-2026 CodePros
+
+//! Opening a data directory whose manifest slots are missing or damaged
+//! (SONNY-8466).
+
+const std = @import("std");
+const testing = std.testing;
+const thread_pool = @import("thread_pool");
+const Engine = @import("engine.zig").Engine;
+const manifest = @import("manifest.zig");
+const segment = @import("segment.zig");
+
+const io = std.Io.Threaded.global_single_threaded.io();
+
+/// A store in a temporary directory: series 1 with a point at each of
+/// 1..`flushes`, every point in a segment of its own.
+const Store = struct {
+    tmp: testing.TmpDir,
+    path: [:0]u8,
+    pool: thread_pool.ThreadPool,
+
+    fn init(self: *Store, flushes: i64) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.path = try self.tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+        errdefer testing.allocator.free(self.path);
+        self.pool = try thread_pool.ThreadPool.init(testing.allocator, .{ .max_threads = 1 });
+        errdefer self.pool.deinit();
+        var eng = try self.open();
+        defer eng.deinit();
+        var ts: i64 = 1;
+        while (ts <= flushes) : (ts += 1) {
+            try eng.appendPoints(1, &.{.{ .ts = ts, .value = ts }});
+            try eng.flush();
+        }
+    }
+
+    fn deinit(self: *Store) void {
+        self.pool.deinit();
+        testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn open(self: *Store) !Engine {
+        return Engine.init(testing.allocator, .{ .data_dir = self.path }, &self.pool);
+    }
+
+    fn expectRefused(self: *Store, expected: anyerror) !void {
+        var eng = self.open() catch |err| return testing.expectEqual(expected, @as(anyerror, err));
+        eng.deinit();
+        return error.TestExpectedError;
+    }
+
+    fn flipByte(self: *Store, name: []const u8) !void {
+        const f = try self.tmp.dir.openFile(io, name, .{ .mode = .read_write });
+        defer f.close(io);
+        var b: [1]u8 = undefined;
+        _ = try f.readPositionalAll(io, &b, 40);
+        b[0] ^= 0xff;
+        try f.writePositionalAll(io, &b, 40);
+    }
+
+    fn read(self: *Store, name: []const u8) ![]u8 {
+        return self.tmp.dir.readFileAlloc(io, name, testing.allocator, .unlimited);
+    }
+};
+
+fn expectTimestamps(eng: *Engine, expected: []const i64) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const it = try eng.queryPoints(arena.allocator(), 1, std.math.minInt(i64), std.math.maxInt(i64));
+    for (expected) |ts| try testing.expectEqual(ts, (it.next() orelse return error.MissingPoint).ts);
+    try testing.expectEqual(null, it.next());
+}
+
+test "open: segments without a manifest are not a new store" {
+    var s: Store = undefined;
+    try s.init(2);
+    defer s.deinit();
+    try s.tmp.dir.deleteFile(io, "manifest.a");
+    try s.tmp.dir.deleteFile(io, "manifest.b");
+    try s.expectRefused(error.ManifestMissing);
+    // Without the WAL as well, and nothing is created on the way.
+    try s.tmp.dir.deleteFile(io, "ts.wal");
+    try s.tmp.dir.deleteFile(io, "ts.uuid");
+    try s.expectRefused(error.ManifestMissing);
+    try testing.expectError(error.FileNotFound, s.tmp.dir.access(io, "ts.uuid", .{}));
+}
+
+test "open: a manifest slot that cannot be read fails the open" {
+    var s: Store = undefined;
+    try s.init(1);
+    defer s.deinit();
+    // manifest.b is the only slot. A directory in place of the other one
+    // is neither missing nor damaged.
+    try s.tmp.dir.createDir(io, "manifest.a", .default_dir);
+    try s.expectRefused(error.IsDir);
+    try s.tmp.dir.deleteFile(io, "manifest.b");
+    try s.expectRefused(error.IsDir);
+}
+
+test "open: an empty manifest slot next to no other fails the open" {
+    var s: Store = undefined;
+    try s.init(0);
+    defer s.deinit();
+    try s.tmp.dir.writeFile(io, .{ .sub_path = "manifest.b", .data = "" });
+    try s.expectRefused(error.FileTooSmall);
+}
+
+test "open: the older manifest slot is reported and no segment id is used twice" {
+    var s: Store = undefined;
+    try s.init(2);
+    defer s.deinit();
+    const before = try s.read("2.tsseg");
+    defer testing.allocator.free(before);
+    try s.flipByte("manifest.a"); // the newer slot
+
+    var eng = try s.open();
+    defer eng.deinit();
+    try testing.expectEqual(@as(u64, 1), eng.stats().manifest_fallbacks);
+    try testing.expectEqual(@as(?anyerror, error.ChecksumMismatch), eng.lastBackgroundError());
+
+    try eng.appendPoints(1, &.{.{ .ts = 3, .value = 3 }});
+    try eng.flush();
+    try expectTimestamps(&eng, &.{ 1, 3 });
+    const after = try s.read("2.tsseg");
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+    try testing.expectEqual(@as(u64, 3), eng.man.segments.items[1].id);
+}
+
+test "open: an intact store reports no fallback" {
+    var s: Store = undefined;
+    try s.init(2);
+    defer s.deinit();
+    var eng = try s.open();
+    defer eng.deinit();
+    try testing.expectEqual(@as(u64, 0), eng.stats().manifest_fallbacks);
+    try testing.expectEqual(null, eng.lastBackgroundError());
+    try expectTimestamps(&eng, &.{ 1, 2 });
+}
+
+test "open: a store that stopped during its first flush keeps its points" {
+    var s: Store = undefined;
+    try s.init(0);
+    defer s.deinit();
+    {
+        var eng = try s.open();
+        defer eng.deinit();
+        try eng.appendPoints(1, &.{ .{ .ts = 1, .value = 1 }, .{ .ts = 2, .value = 2 } });
+    }
+    // The segment was written, the first manifest was not.
+    const partial = segment.SEGMENT_MAGIC_V4 ++ [_]u8{0} ** 20;
+    try s.tmp.dir.writeFile(io, .{ .sub_path = "1.tsseg", .data = &partial });
+    var eng = try s.open();
+    defer eng.deinit();
+    try expectTimestamps(&eng, &.{ 1, 2 });
+    try eng.flush();
+    try testing.expectEqual(@as(u64, 2), eng.man.segments.items[0].id);
+    try expectTimestamps(&eng, &.{ 1, 2 });
+}
+
+test "open: two slots with the same counter" {
+    var s: Store = undefined;
+    try s.init(1);
+    defer s.deinit();
+    const slot = try s.read("manifest.b");
+    defer testing.allocator.free(slot);
+    try s.tmp.dir.writeFile(io, .{ .sub_path = "manifest.a", .data = slot });
+    var m = try manifest.Manifest.init(testing.allocator, s.path);
+    defer m.deinit();
+    try testing.expectEqual(@as(usize, 1), m.segments.items.len);
+}

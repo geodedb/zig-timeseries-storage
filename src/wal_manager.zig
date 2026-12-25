@@ -7,8 +7,8 @@ const wal_lib = @import("wal");
 const wal_record = @import("wal_record.zig");
 const fs_perm = @import("fs_perm.zig");
 const WalRecord = wal_record.WalRecord;
-const TS_IDENTITY_FILE = "ts.uuid";
-const WAL_FILE = "ts.wal";
+pub const TS_IDENTITY_FILE = "ts.uuid";
+pub const WAL_FILE = "ts.wal";
 
 /// Errors specific to WAL recovery and integrity checks. Module
 /// functions that can ALSO fail with allocator or file-system errors
@@ -243,6 +243,18 @@ pub const WalManager = struct {
         }
 
         return all_records.toOwnedSlice(allocator);
+    }
+
+    /// LSN of the oldest record still in the log.
+    pub fn firstLsn(self: *WalManager) !?u64 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var iter = try self.inner.iterator(0);
+        defer iter.deinit();
+        var entry = try iter.next() orelse return null;
+        defer entry.deinit();
+        return entry.lsn;
     }
 
     pub fn forEachFrom(

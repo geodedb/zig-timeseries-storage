@@ -90,6 +90,7 @@ test {
     _ = @import("timestamp_format_test.zig");
     _ = @import("flush_durability_test.zig");
     _ = @import("encrypted_query_test.zig");
+    _ = @import("store_open_test.zig");
 }
 
 test "root: named error sets are reachable and well-formed" {

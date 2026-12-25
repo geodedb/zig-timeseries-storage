@@ -719,6 +719,10 @@ pub const StatsSnapshot = struct {
     /// Number of times a query returned a block under
     /// `LegacyTimestampPolicy.as_decoded` that the default refuses.
     legacy_blocks_as_decoded: u64 = 0,
+    /// 1 when this open found the newer manifest slot damaged and used the
+    /// older one: what the last publish before it recorded is not known,
+    /// and segments written since are not in the list.
+    manifest_fallbacks: u64 = 0,
 };
 
 /// Internal, lock-free counter storage for `Engine`. Each field
@@ -751,6 +755,7 @@ pub const EngineCounters = struct {
     segment_integrity_failures: std.atomic.Value(u64) = .init(0),
     wal_compactions_refused: std.atomic.Value(u64) = .init(0),
     legacy_blocks_as_decoded: std.atomic.Value(u64) = .init(0),
+    manifest_fallbacks: std.atomic.Value(u64) = .init(0),
 
     /// Snapshot every field into a plain-`u64` `StatsSnapshot`.
     /// Each load is `.acquire`; the resulting snapshot is internally
@@ -773,6 +778,7 @@ pub const EngineCounters = struct {
             .segment_integrity_failures = self.segment_integrity_failures.load(.acquire),
             .wal_compactions_refused = self.wal_compactions_refused.load(.acquire),
             .legacy_blocks_as_decoded = self.legacy_blocks_as_decoded.load(.acquire),
+            .manifest_fallbacks = self.manifest_fallbacks.load(.acquire),
         };
     }
 };
@@ -986,7 +992,10 @@ pub const Engine = struct {
     /// - `error.FileNotFound` if `config.data_dir` does not exist or, when
     ///   `config.create_identity_if_missing == false`, when `ts.uuid` is
     ///   missing.
-    /// - `error.InvalidMagic`/`error.ChecksumMismatch` on a corrupt manifest.
+    /// - `error.InvalidMagic`/`error.ChecksumMismatch` when no intact
+    ///   manifest slot is left. With one intact slot the open succeeds and
+    ///   `lastBackgroundError` and `StatsSnapshot.manifest_fallbacks` tell.
+    /// - `error.ManifestMissing` for segment files without a manifest.
     /// - `error.OutOfMemory` on allocator failure.
     /// - Any I/O error from the underlying WAL or filesystem.
     ///
@@ -1032,6 +1041,31 @@ pub const Engine = struct {
         );
         errdefer man.deinit();
 
+        const wal_dir = try std.Io.Dir.cwd().openDir(io, config.data_dir, .{ .iterate = true });
+        errdefer wal_dir.close(io);
+
+        // An id names one segment for good: a file the manifest does not
+        // list may hold points that the lost slot listed.
+        const on_disk = try scanSegmentFiles(io, wal_dir);
+        man.next_segment_id = @max(man.next_segment_id, on_disk.highest_id +| 1);
+        // Segments without a manifest are left by a stop during the first
+        // flush, and then every record is still in the WAL.
+        const interrupted_first_flush = man.is_new and on_disk.has_files;
+        if (interrupted_first_flush) {
+            for ([_][]const u8{ wal_manager.WAL_FILE, wal_manager.TS_IDENTITY_FILE }) |name| {
+                wal_dir.access(io, name, .{}) catch |err| switch (err) {
+                    error.FileNotFound => return error.ManifestMissing,
+                    else => return err,
+                };
+            }
+        }
+        if (man.fallback_error) |err| {
+            log.warn(
+                "a manifest slot in '{s}' is damaged ({s}); using the other one with counter {d}, checkpoint LSN {d} and {d} segment(s). Segment files it does not list are kept",
+                .{ config.data_dir, @errorName(err), man.counter, man.last_checkpoint_lsn, man.segments.items.len },
+            );
+        }
+
         // P-OBS-001: track integrity failures encountered during
         // segment verification so we can surface them in the first
         // stats() snapshot.
@@ -1052,11 +1086,9 @@ pub const Engine = struct {
         // and publish them atomically.
         try man.publishInitialSnapshot();
 
-        // SONNY-6623: the engine owns this handle (the wal library only
+        // SONNY-6623: the engine owns `wal_dir` (the wal library only
         // borrows it); `deinit` closes it after `wal.deinit`. errdefer
         // order is LIFO, so on a later failure `wal.deinit` runs first.
-        const wal_dir = try std.Io.Dir.cwd().openDir(io, config.data_dir, .{});
-        errdefer wal_dir.close(io);
         var wal = try wal_manager.WalManager.init(allocator, wal_dir, man.ts_uuid, man.last_checkpoint_lsn, .{
             .create_identity_if_missing = config.create_identity_if_missing,
             // Closes SEC-006 / partial GAP-0001 (WAL portion only).
@@ -1069,6 +1101,7 @@ pub const Engine = struct {
             .salvage_corrupt_records = config.wal_recovery == .salvage,
         });
         errdefer wal.deinit();
+        if (interrupted_first_flush and (try wal.firstLsn()) != 1) return error.ManifestMissing;
 
         // ENT-002 / ENT-005: pre-size the memtable's per-shard
         // AutoHashMaps and the per-series ArrayLists so the steady-state
@@ -1148,9 +1181,11 @@ pub const Engine = struct {
             .io = io,
             .reader_cache = SegmentReaderCache.init(allocator, DEFAULT_SEGMENT_READER_CACHE_CAPACITY),
             .series_watermarks = seeded_watermarks,
+            .last_background_error = man.fallback_error,
             .counters = .{
                 .wal_records_dropped = .init(wal_drops),
                 .segment_integrity_failures = .init(integrity_failures),
+                .manifest_fallbacks = .init(@intFromBool(man.fallback_error != null)),
             },
         };
     }
@@ -1210,6 +1245,22 @@ pub const Engine = struct {
             };
             self.mu.unlock(io);
         }
+    }
+
+    const SegmentFiles = struct { highest_id: u64 = 0, has_files: bool = false };
+
+    /// Highest id among the names `<id>.tsseg` in the data directory, and
+    /// whether any of them is a file.
+    fn scanSegmentFiles(io: std.Io, dir: std.Io.Dir) !SegmentFiles {
+        var found: SegmentFiles = .{};
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            const stem = std.mem.cutSuffix(u8, entry.name, ".tsseg") orelse continue;
+            const id = std.fmt.parseInt(u64, stem, 10) catch continue;
+            found.highest_id = @max(found.highest_id, id);
+            if (entry.kind != .directory) found.has_files = true;
+        }
+        return found;
     }
 
     /// Iterate every segment referenced by `man` and prove that the
