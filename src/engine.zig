@@ -2988,7 +2988,7 @@ pub const Engine = struct {
         var block_it = reader_ptr.iterator();
         var remaining_blocks: ?u32 = null;
         if (reader_ptr.findSeries(series_id)) |hit| {
-            block_it.offset = hit.offset;
+            block_it = reader_ptr.seek(hit);
             remaining_blocks = hit.count;
         } else if (reader_ptr.footer != null) {
             // Footer present and the series is not indexed -> the

@@ -195,6 +195,9 @@ pub const FooterEntry = struct {
     series_id: types.SeriesId,
     first_block_offset: u64,
     block_count: u32,
+    /// Index within the segment of the block at `first_block_offset`.
+    /// Not stored: derived from the other entries when a footer is loaded.
+    first_block_index: u32 = 0,
 
     pub const encoded_size: usize = 16 + 8 + 4; // 28 bytes
 
@@ -226,6 +229,9 @@ pub const FooterLookup = struct {
     /// Number of consecutive blocks (starting at `offset`) that the
     /// writer recorded for this series.
     count: u32,
+    /// Index within the segment of the block at `offset`, which is part
+    /// of the AAD of an encrypted block.
+    block_index: u32,
 };
 
 /// In-memory representation of the parsed footer index.
@@ -240,6 +246,25 @@ pub const Footer = struct {
         self.entries = &[_]FooterEntry{};
     }
 
+    /// Set `first_block_index` of every entry. The blocks of a series are
+    /// consecutive and every block belongs to one entry, so the index is
+    /// the number of blocks in the entries with a lower offset.
+    fn indexBlocks(entries: []FooterEntry, allocator: Allocator) !void {
+        const order = try allocator.alloc(u32, entries.len);
+        defer allocator.free(order);
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        std.mem.sort(u32, order, @as([]const FooterEntry, entries), struct {
+            fn lessThan(all: []const FooterEntry, a: u32, b: u32) bool {
+                return all[a].first_block_offset < all[b].first_block_offset;
+            }
+        }.lessThan);
+        var index: u32 = 0;
+        for (order) |i| {
+            entries[i].first_block_index = index;
+            index +%= entries[i].block_count;
+        }
+    }
+
     /// O(log entries) binary search over the sorted entry slice.
     /// Returns `null` when the series is not indexed in this footer —
     /// the caller MUST treat that as "fall back to the full scan",
@@ -252,7 +277,11 @@ pub const Footer = struct {
             const mid = lo + (hi - lo) / 2;
             const entry = self.entries[mid];
             if (entry.series_id == series_id) {
-                return .{ .offset = entry.first_block_offset, .count = entry.block_count };
+                return .{
+                    .offset = entry.first_block_offset,
+                    .count = entry.block_count,
+                    .block_index = entry.first_block_index,
+                };
             } else if (entry.series_id < series_id) {
                 lo = mid + 1;
             } else {
@@ -441,6 +470,12 @@ pub const SegmentWriter = struct {
     /// writer, but the guard exists for paranoia.
     footer_written: bool = false,
 
+    /// Series of the last block. The footer describes a series as one run
+    /// of blocks, so a segment with interleaved series gets none and is
+    /// scanned in full.
+    last_series: ?types.SeriesId = null,
+    interleaved: bool = false,
+
     pub fn init(allocator: Allocator, path: []const u8) !SegmentWriter {
         return initWithEncryption(allocator, path, null);
     }
@@ -511,7 +546,7 @@ pub const SegmentWriter = struct {
     /// fully readable via the existing block-iterator path.
     fn writeFooterIfNeeded(self: *SegmentWriter) !void {
         if (self.footer_written) return;
-        if (self.series_index.count() == 0) return;
+        if (self.series_index.count() == 0 or self.interleaved) return;
 
         const entry_count = self.series_index.count();
         // Sort the entries ascending by series_id so the reader can
@@ -640,6 +675,7 @@ pub const SegmentWriter = struct {
             // count. The `first_block_offset` stays at the offset of
             // the very first block for this series.
             gop.value_ptr.block_count += 1;
+            if (self.last_series != series_id) self.interleaved = true;
         } else {
             gop.value_ptr.* = .{
                 .series_id = series_id,
@@ -647,6 +683,8 @@ pub const SegmentWriter = struct {
                 .block_count = 1,
             };
         }
+
+        self.last_series = series_id;
 
         if (self.encryption) |enc| {
             try self.writeEncryptedBlock(series_id, encoder.stats, plaintext, enc);
@@ -914,6 +952,7 @@ pub const SegmentReader = struct {
             e.* = FooterEntry.deserialize(body_buf[pos..][0..FooterEntry.encoded_size]);
             pos += FooterEntry.encoded_size;
         }
+        try Footer.indexBlocks(entries, allocator);
 
         return .{
             .footer = .{ .entries = entries, .crc32c = stored },
@@ -977,6 +1016,11 @@ pub const SegmentReader = struct {
             .reader = self,
             .offset = SEGMENT_MAGIC.len, // every magic is the same length
         };
+    }
+
+    /// Block iterator starting at the first block of an indexed series.
+    pub fn seek(self: *SegmentReader, hit: FooterLookup) BlockIterator {
+        return .{ .reader = self, .offset = hit.offset, .block_index = hit.block_index };
     }
 };
 

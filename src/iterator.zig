@@ -72,18 +72,21 @@ pub const SegmentIterator = struct {
         const reader = try segment.SegmentReader.init(allocator, path);
         // Both v2 and v3 segment magics are the same length (8).
         var start_offset: u64 = segment.SEGMENT_MAGIC.len;
+        var start_index: u32 = 0;
         var remaining: ?u32 = null;
         if (reader.findSeries(series_id)) |hit| {
             // Jump directly to the first block belonging to this
             // series. The footer's `count` bounds the scan so we stop
             // as soon as the series' consecutive run ends.
             start_offset = hit.offset;
+            start_index = hit.block_index;
             remaining = hit.count;
         }
         return .{
             .allocator = allocator,
             .reader = reader,
             .offset = start_offset,
+            .block_index = start_index,
             .series_id = series_id,
             .start_ts = start_ts,
             .end_ts = end_ts,

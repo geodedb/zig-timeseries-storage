@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The WAL checkpoint of a flush covers exactly the points in its segment, also across restarts (SONNY-8466).
 - Compaction and segment readers release everything they hold when an allocation fails (SONNY-8466).
 - A flush splits a series that has more points than one block holds (SONNY-8466).
+- Readers that start at an indexed block use its offset and its block index. A segment with interleaved series is written without a footer (SONNY-8466).
+- Queries return the points of every series in an encrypted segment, also from files of earlier versions. Points that an application did not get before can appear after the update (SONNY-8466).
 
 ## [0.2.27] - 2026-12-21
 
