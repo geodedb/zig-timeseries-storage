@@ -54,6 +54,31 @@ fn computePointsPerSeriesHint(max_memtable_points: usize, expected_series: usize
 /// engines share a process. Closes the LRU dimension of P-MEM-006.
 pub const DEFAULT_SEGMENT_READER_CACHE_CAPACITY: usize = 64;
 
+/// Tells waiters on `Engine.mu` that a worker has finished. Like a condition
+/// variable, but a wait also ends after `recheck_ms`, because nobody can
+/// signal that the pool cancelled a worker.
+const DoneSignal = struct {
+    epoch: std.atomic.Value(u32) = .init(0),
+
+    const recheck_ms = 100;
+
+    pub fn waitUncancelable(self: *DoneSignal, io: std.Io, mu: *std.Io.Mutex) void {
+        const epoch = self.epoch.load(.acquire);
+        mu.unlock(io);
+        // Woken, timed out or cancelled: the caller looks again.
+        io.futexWaitTimeout(u32, &self.epoch.raw, epoch, .{ .duration = .{
+            .raw = .fromMilliseconds(recheck_ms),
+            .clock = .awake,
+        } }) catch {};
+        mu.lockUncancelable(io);
+    }
+
+    fn broadcast(self: *DoneSignal, io: std.Io) void {
+        _ = self.epoch.fetchAdd(1, .release);
+        io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+    }
+};
+
 /// Bounded LRU cache of open `SegmentReader` handles, indexed by
 /// segment id (P-IO-001 / P-MEM-006). Avoids reopening the same
 /// segment file across successive queries.
@@ -817,7 +842,15 @@ pub const Engine = struct {
     /// and the back-pressure branch of `appendPoints` use this to
     /// block efficiently instead of `Thread.yield`-spinning. Pair
     /// with `mu`.
-    done_cv: std.Io.Condition = std.Io.Condition.init,
+    done_cv: DoneSignal = .{},
+    /// The pool's own account of the workers: it completes a group also for
+    /// a task that a shutdown of the pool cancelled. `*_queued` is set until
+    /// the worker starts. Both together tell a cancelled worker, see
+    /// `reapCancelledLocked`. Guarded by `mu`.
+    flush_group: thread_pool.WaitGroup = .{},
+    compaction_group: thread_pool.WaitGroup = .{},
+    flush_queued: bool = false,
+    compaction_queued: bool = false,
     allocator: Allocator,
     config: EngineConfig,
     wal: wal_manager.WalManager,
@@ -1520,8 +1553,11 @@ pub const Engine = struct {
         // A memtable kept after a failed flush has no worker to wait for;
         // its records are still in the WAL.
         while ((self.flushing_mem != null and !self.flush_failed) or self.compaction_running or self.flush_workers_active > 0) {
-            self.done_cv.waitUncancelable(io, &self.mu);
+            self.waitWorkersLocked(io);
         }
+        // The pool completes the groups after the workers have returned.
+        self.flush_group.wait();
+        self.compaction_group.wait();
 
         // graph-storage close-durability parity (0a0f9f0/557a62d
         // cluster): a clean close must leave the WAL tail durable.
@@ -1840,7 +1876,7 @@ pub const Engine = struct {
         while (self.active_mem.load(.acquire).shouldFlush()) {
             if (self.flushing_mem == null) return self.rotateLocked(io);
             if (self.flush_failed) return self.submitFlushLocked(io);
-            self.done_cv.waitUncancelable(io, &self.mu);
+            self.waitWorkersLocked(io);
         }
     }
 
@@ -1854,7 +1890,7 @@ pub const Engine = struct {
             } else if (self.flush_failed) {
                 try self.retryFlushLocked(io);
             } else {
-                self.done_cv.waitUncancelable(io, &self.mu);
+                self.waitWorkersLocked(io);
             }
         }
     }
@@ -1875,7 +1911,7 @@ pub const Engine = struct {
         // closes Q-REL-010: a concurrent caller's flush completing
         // before ours can no longer cause us to return prematurely.
         while (self.flushes_completed < target) {
-            self.done_cv.waitUncancelable(io, &self.mu);
+            self.waitWorkersLocked(io);
         }
         if (self.last_failed_flush >= target) return error.FlushFailed;
     }
@@ -1909,12 +1945,40 @@ pub const Engine = struct {
         try self.submitFlushLocked(io);
     }
 
+    /// Wait until a worker finishes something, or a while. Must be called
+    /// with `self.mu` held; the caller checks its condition again.
+    fn waitWorkersLocked(self: *Engine, io: std.Io) void {
+        self.done_cv.waitUncancelable(io, &self.mu);
+        self.reapCancelledLocked(io);
+    }
+
+    /// Note the workers that a shutdown of the pool cancelled: their group
+    /// is complete, but they never started. A cancelled flush counts as a
+    /// failed one, a cancelled compaction as not submitted.
+    fn reapCancelledLocked(self: *Engine, io: std.Io) void {
+        if (self.flush_queued and self.flush_group.pending.load(.acquire) == 0) {
+            self.flush_queued = false;
+            self.flush_failed = true;
+            self.flushes_completed += 1;
+            self.last_failed_flush = self.flushes_completed;
+            self.recordBackgroundErrorLocked(.flush, error.TaskCancelled);
+            self.done_cv.broadcast(io);
+        }
+        if (self.compaction_queued and self.compaction_group.pending.load(.acquire) == 0) {
+            self.compaction_queued = false;
+            self.compaction_running = false;
+            self.done_cv.broadcast(io);
+        }
+    }
+
     /// Submit a worker for `flushing_mem`. On failure the memtable stays
     /// in the slot like after a failed flush. Must be called with
     /// `self.mu` held.
     fn submitFlushLocked(self: *Engine, io: std.Io) !void {
         self.flush_failed = false;
-        _ = self.pool.submit(flushWorker, self, .{}) catch |err| {
+        self.flush_queued = true;
+        _ = self.pool.submit(flushWorker, self, .{ .wait_group = &self.flush_group }) catch |err| {
+            self.flush_queued = false;
             self.flush_failed = true;
             self.done_cv.broadcast(io);
             return err;
@@ -1932,6 +1996,7 @@ pub const Engine = struct {
         // `triggerCompaction` calls that touch `self.wal` /
         // `self.man` after the lock has been released.
         self.mu.lockUncancelable(io);
+        self.flush_queued = false;
         self.flush_workers_active += 1;
         self.mu.unlock(io);
 
@@ -2095,7 +2160,7 @@ pub const Engine = struct {
             if (self.flush_failed) {
                 try self.retryFlushLocked(io);
             } else {
-                self.done_cv.waitUncancelable(io, &self.mu);
+                self.waitWorkersLocked(io);
             }
         }
         if (self.active_mem.load(.acquire).point_count.load(.acquire) > 0) {
@@ -2361,8 +2426,10 @@ pub const Engine = struct {
             defer self.mu.unlock(io);
             if (!self.compaction_running) {
                 self.compaction_running = true;
+                self.compaction_queued = true;
                 self.pending_compaction_level = target_level;
-                _ = self.pool.submit(compactionWorker, self, .{}) catch {
+                _ = self.pool.submit(compactionWorker, self, .{ .wait_group = &self.compaction_group }) catch {
+                    self.compaction_queued = false;
                     self.compaction_running = false;
                     // No worker actually ran, so wake anyone parked
                     // on the "compaction_running == false" predicate.
@@ -2397,7 +2464,7 @@ pub const Engine = struct {
         // not want two compactions racing over the same L0 segments.
         self.mu.lockUncancelable(io);
         while (self.compaction_running) {
-            self.done_cv.waitUncancelable(io, &self.mu);
+            self.waitWorkersLocked(io);
         }
         self.compaction_running = true;
         self.mu.unlock(io);
@@ -2481,6 +2548,7 @@ pub const Engine = struct {
         // one that just submitted us.
         self.mu.lockUncancelable(io);
         const level = self.pending_compaction_level;
+        self.compaction_queued = false;
         self.mu.unlock(io);
 
         const result = switch (level) {

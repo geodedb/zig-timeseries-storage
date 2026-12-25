@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `deinit`, `flush` and `compactAll` return when the thread pool was shut down with `cancel_pending` before a queued flush or compaction ran. Such a flush returns `FlushFailed`, `lastBackgroundError` returns `TaskCancelled`, and the points stay in the WAL (SONNY-8466).
 - The WAL checkpoint of a flush covers exactly the points in its segment, also across restarts (SONNY-8466).
 - Compaction and segment readers release everything they hold when an allocation fails (SONNY-8466).
 - A flush splits a series that has more points than one block holds (SONNY-8466).
