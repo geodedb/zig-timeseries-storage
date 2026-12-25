@@ -1648,7 +1648,10 @@ pub const Engine = struct {
     /// Errors:
     /// - `error.OutOfMemory` if the payload buffer or memtable cannot grow.
     /// - WAL I/O errors (disk full, permissions, fsync failures) bubble
-    ///   up unchanged.
+    ///   up unchanged. `error.WalPoisoned` means that the log takes no
+    ///   more records until it is opened again. Points accepted before stay
+    ///   readable; `flush` writes them to a segment without the log, after
+    ///   which `deinit` and `init` lose nothing.
     /// - `error.FlushFailed` when the memtable is full and the previous
     ///   one still cannot be flushed. Nothing was written; the call may be
     ///   retried, and each call retries the flush.
