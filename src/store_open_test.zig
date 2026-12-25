@@ -347,3 +347,96 @@ test "query: a damaged block header hides no points without an index" {
 test "query: a damaged block header hides no points in an encrypted segment" {
     try testDamagedHeader(@splat(3), true);
 }
+
+test "manifest: a list of segments that could not be read back is not written" {
+    var s: Store = undefined;
+    try s.init(0);
+    defer s.deinit();
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/manifest.a", .{s.path});
+    defer testing.allocator.free(path);
+    var man = try manifest.Manifest.init(testing.allocator, s.path);
+    defer man.deinit();
+    const meta: manifest.SegmentMeta = .{ .id = 1, .min_ts = 0, .max_ts = 0, .level = 0, .point_count = 1 };
+    const count = @import("limits.zig").MAX_MANIFEST_SIZE / 33;
+    try man.segments.appendNTimes(testing.allocator, meta, count - 10);
+    try man.writeToFile(testing.allocator, path);
+    var back = (try manifest.Manifest.readFromFile(testing.allocator, path)).?;
+    back.segments.deinit(testing.allocator);
+    try man.segments.appendNTimes(testing.allocator, meta, 11);
+    try testing.expectError(error.ManifestTooLarge, man.writeToFile(testing.allocator, path));
+    back = (try manifest.Manifest.readFromFile(testing.allocator, path)).?;
+    back.segments.deinit(testing.allocator);
+}
+
+test "retention: pruning and compaction take turns" {
+    var s: Store = undefined;
+    try s.init(1);
+    defer s.deinit();
+    var eng = try Engine.init(testing.allocator, .{
+        .data_dir = s.path,
+        .retention_max_age_ms = 100,
+        .retention_now_override = 1000,
+    }, &s.pool);
+    defer eng.deinit();
+    try eng.appendPoints(1, &.{.{ .ts = 1000, .value = 1 }});
+    try eng.flush();
+    const Task = struct {
+        fn compact(e: *Engine, result: *anyerror!void) void {
+            result.* = e.compactAll();
+        }
+        fn prune(e: *Engine, result: *anyerror!u32) void {
+            result.* = e.pruneExpired();
+        }
+    };
+    // The compaction has read both segments and waits to publish.
+    eng.holdFiles();
+    var compacted: anyerror!void = {};
+    const compaction = try std.Thread.spawn(.{}, Task.compact, .{ &eng, &compacted });
+    while (true) {
+        s.tmp.dir.access(io, "3.tsseg", .{}) catch {
+            try std.Thread.yield();
+            continue;
+        };
+        break;
+    }
+    var pruned: anyerror!u32 = 0;
+    const pruning = try std.Thread.spawn(.{}, Task.prune, .{ &eng, &pruned });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    eng.releaseFiles();
+    compaction.join();
+    pruning.join();
+    try compacted;
+    // The new segment is not expired as a whole.
+    try testing.expectEqual(0, try pruned);
+    try testing.expectEqual(null, eng.lastBackgroundError());
+    try testing.expectEqual(1, eng.man.segments.items.len);
+}
+
+test "strict order: concurrent appends to a series" {
+    var s: Store = undefined;
+    try s.init(0);
+    defer s.deinit();
+    var eng = try Engine.init(testing.allocator, .{ .data_dir = s.path, .allow_cross_segment_ooo = false }, &s.pool);
+    defer eng.deinit();
+    const memtable = @import("memtable.zig");
+    const Append = struct {
+        fn run(e: *Engine, ts: i64) void {
+            e.appendPoints(1, &.{.{ .ts = ts, .value = ts }}) catch {};
+        }
+    };
+    var ts: i64 = 0;
+    while (ts < 100) : (ts += 10) {
+        // All of them have seen the same newest timestamp.
+        const order = &eng.append_order[memtable.shardIndex(1)];
+        order.lockUncancelable(eng.io);
+        var threads: [4]std.Thread = undefined;
+        for (&threads, 1..) |*t, i| t.* = try std.Thread.spawn(.{}, Append.run, .{ &eng, ts + 5 - @as(i64, @intCast(i)) });
+        try io.sleep(.fromMilliseconds(20), .awake);
+        order.unlock(eng.io);
+        for (threads) |t| t.join();
+    }
+    const entry = eng.active_mem.load(.acquire).shards[memtable.shardIndex(1)].series.getPtr(1).?;
+    try testing.expect(entry.points.items.len >= 10);
+    const items = entry.points.items;
+    for (items[0 .. items.len - 1], items[1..]) |a, b| try testing.expect(a.ts <= b.ts);
+}

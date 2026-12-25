@@ -812,6 +812,8 @@ pub const Manifest = struct {
         else
             try allocator.dupe(u8, plaintext);
         defer allocator.free(final_bytes);
+        // The reader's limit, which is reached before MAX_SEGMENTS_PER_MANIFEST.
+        if (final_bytes.len > limits.MAX_MANIFEST_SIZE) return error.ManifestTooLarge;
 
         const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
         defer allocator.free(tmp_path);

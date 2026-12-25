@@ -1001,9 +1001,11 @@ pub const Engine = struct {
     /// touched in the current process — same growth shape as the
     /// memtable's series map.
     ///
-    /// Concurrency: every read/write happens under `self.mu` from
-    /// `appendPoints`, so no additional synchronisation is needed.
+    /// Concurrency: guarded by `watermarks_mu`, the innermost lock. The
+    /// entry of a series changes only under its `append_order`, so that the
+    /// check, the WAL append and the update of one call belong together.
     series_watermarks: std.AutoHashMapUnmanaged(types.SeriesId, i64) = .{},
+    watermarks_mu: std.Io.Mutex = .init,
 
     /// Engine-wide latency / throughput counters. Each field is a
     /// `std.atomic.Value(u64)` updated lock-free by every hot path
@@ -1183,7 +1185,7 @@ pub const Engine = struct {
         // timestamps it rejected before the crash. Seed every
         // replayed series here with
         // max(segment-global max_ts, replayed per-series max ts) —
-        // the same conservative segment seed checkOoOLocked uses,
+        // the same conservative segment seed seedWatermarkLocked uses,
         // widened by what the WAL tail actually contained.
         //
         // Single-threaded: init has not published the engine yet, so
@@ -1689,7 +1691,7 @@ pub const Engine = struct {
         if (!self.config.allow_cross_segment_ooo) {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
-            try self.checkOoOLocked(series_id, points);
+            try self.seedWatermarkLocked(series_id);
         }
 
         // P-LOCK-005: encode payload per-call. The previous
@@ -1722,17 +1724,12 @@ pub const Engine = struct {
             try self.appendAndInsert(series_id, points, payload);
         }
 
-        // Re-enter `engine.mu` briefly to (a) potentially rotate the
-        // memtable if it tripped the flush threshold and (b) bump
-        // the strict-mode watermark. Both are short critical sections
-        // that touch engine-wide state.
+        // Re-enter `engine.mu` briefly to potentially rotate the
+        // memtable if it tripped the flush threshold.
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             try self.maybeTriggerFlushLocked(io);
-            if (!self.config.allow_cross_segment_ooo) {
-                try self.bumpWatermarkLocked(series_id, points);
-            }
         }
 
         // Counters are bumped only on a clean return; failed calls
@@ -1754,6 +1751,7 @@ pub const Engine = struct {
         const order = &self.append_order[memtable.shardIndex(series_id)];
         order.lockUncancelable(self.io);
         defer order.unlock(self.io);
+        if (!self.config.allow_cross_segment_ooo) try self.checkOutOfOrder(series_id, points);
 
         // WAL append: `WalManager` has its own internal mutex
         // (ENT-006) so concurrent calls serialise inside the WAL
@@ -1780,11 +1778,11 @@ pub const Engine = struct {
         target_mem.beginAppend();
         defer target_mem.endAppend();
         try target_mem.insert(series_id, points);
+        if (!self.config.allow_cross_segment_ooo) self.bumpWatermark(series_id, points);
     }
 
-    /// Strict-mode OoO check (GAP-0010). Verifies every point's
-    /// timestamp is >= the running per-series watermark. Caller
-    /// MUST hold `self.mu`.
+    /// Give `series_id` a watermark for `checkOutOfOrder` if it has none.
+    /// Caller MUST hold `self.mu`.
     ///
     /// The watermark is the max of:
     ///   * the highest timestamp ever passed to `appendPoints` for
@@ -1796,11 +1794,7 @@ pub const Engine = struct {
     /// every batch must be monotonically non-decreasing per series.
     /// The check costs one HashMap lookup per call regardless of
     /// `points.len`.
-    fn checkOoOLocked(
-        self: *Engine,
-        series_id: types.SeriesId,
-        points: []const types.Point,
-    ) !void {
+    fn seedWatermarkLocked(self: *Engine, series_id: types.SeriesId) !void {
         // Lazily seed the watermark from the manifest. The manifest
         // tracks per-segment min/max; we approximate the per-series
         // watermark with the global max across all segments since
@@ -1811,6 +1805,8 @@ pub const Engine = struct {
         // but predate a segment that does NOT contain this series.
         // Callers that need finer-grained tracking must enable the
         // permissive mode and rely on overlap-aware compaction.
+        self.watermarks_mu.lockUncancelable(self.io);
+        defer self.watermarks_mu.unlock(self.io);
         if (!self.series_watermarks.contains(series_id)) {
             var seeded: i64 = std.math.minInt(i64);
             for (self.man.segments.items) |seg| {
@@ -1818,28 +1814,27 @@ pub const Engine = struct {
             }
             try self.series_watermarks.put(self.allocator, series_id, seeded);
         }
+    }
 
+    /// Strict-mode OoO check (GAP-0010). Verifies every point's timestamp
+    /// is >= the per-series watermark. Caller MUST hold the series'
+    /// `append_order`.
+    fn checkOutOfOrder(self: *Engine, series_id: types.SeriesId, points: []const types.Point) !void {
+        self.watermarks_mu.lockUncancelable(self.io);
         const wm = self.series_watermarks.get(series_id).?;
+        self.watermarks_mu.unlock(self.io);
         for (points) |pt| {
             if (pt.ts < wm) return error.OutOfOrderTimestamp;
         }
     }
 
-    /// Strict-mode watermark update (GAP-0010). Caller MUST hold
-    /// `self.mu`. No-op in permissive mode.
-    fn bumpWatermarkLocked(
-        self: *Engine,
-        series_id: types.SeriesId,
-        points: []const types.Point,
-    ) !void {
-        var local_max: i64 = std.math.minInt(i64);
-        for (points) |pt| {
-            if (pt.ts > local_max) local_max = pt.ts;
-        }
-        const current = self.series_watermarks.get(series_id) orelse std.math.minInt(i64);
-        if (local_max > current) {
-            try self.series_watermarks.put(self.allocator, series_id, local_max);
-        }
+    /// Strict-mode watermark update (GAP-0010). Caller MUST hold the
+    /// series' `append_order`.
+    fn bumpWatermark(self: *Engine, series_id: types.SeriesId, points: []const types.Point) void {
+        self.watermarks_mu.lockUncancelable(self.io);
+        defer self.watermarks_mu.unlock(self.io);
+        const watermark = self.series_watermarks.getPtr(series_id).?;
+        for (points) |pt| watermark.* = @max(watermark.*, pt.ts);
     }
 
     /// Serialise `(series_id, points)` into `buf` (which must be
@@ -2465,12 +2460,7 @@ pub const Engine = struct {
 
         // Wait for any in-flight background compaction to drain. We do
         // not want two compactions racing over the same L0 segments.
-        self.mu.lockUncancelable(io);
-        while (self.compaction_running) {
-            self.waitWorkersLocked(io);
-        }
-        self.compaction_running = true;
-        self.mu.unlock(io);
+        self.claimCompaction(io);
 
         // P-OBS-001: time the forced compaction body. Same accounting
         // policy as the background worker — counter bumps regardless
@@ -2487,6 +2477,15 @@ pub const Engine = struct {
         }
 
         try self.compactReadable(compactL0Forced);
+    }
+
+    /// Wait for the running compaction and keep others from starting, until
+    /// the caller clears `compaction_running` and broadcasts `done_cv`.
+    fn claimCompaction(self: *Engine, io: std.Io) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (self.compaction_running) self.waitWorkersLocked(io);
+        self.compaction_running = true;
     }
 
     /// Run `pass`, and again without each segment it finds unreadable.
@@ -2953,7 +2952,17 @@ pub const Engine = struct {
             const ts_ns = std.Io.Clock.Timestamp.now(io, .real).raw.nanoseconds;
             break :blk @divTrunc(ts_ns, std.time.ns_per_ms);
         };
-        const cutoff = now - max_age;
+        const cutoff = now -| max_age;
+
+        // A compaction would write the points of a segment removed here to
+        // its output, and one removed by it is no longer ours to remove.
+        self.claimCompaction(io);
+        defer {
+            self.mu.lockUncancelable(io);
+            self.compaction_running = false;
+            self.done_cv.broadcast(io);
+            self.mu.unlock(io);
+        }
 
         var doomed_ids = std.ArrayList(u64).empty;
         defer doomed_ids.deinit(self.allocator);
