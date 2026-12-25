@@ -74,11 +74,15 @@ const SegmentReaderCache = struct {
         /// from `tick` on every acquire so eviction can pick the
         /// numerically smallest one.
         last_used: u64,
+        /// The segment is gone; the last `release` closes the reader.
+        retired: bool = false,
     };
 
     allocator: Allocator,
     mu: std.Io.Mutex = std.Io.Mutex.init,
-    entries: std.AutoHashMapUnmanaged(u64, Entry) = .{},
+    /// Entries have an address of their own: the map moves its values when
+    /// it grows, and borrowers hold a pointer to the reader.
+    entries: std.AutoHashMapUnmanaged(u64, *Entry) = .{},
     capacity: usize,
     tick: u64 = 0,
 
@@ -88,10 +92,13 @@ const SegmentReaderCache = struct {
 
     fn deinit(self: *SegmentReaderCache) void {
         var it = self.entries.iterator();
-        while (it.next()) |kv| {
-            kv.value_ptr.reader.deinit();
-        }
+        while (it.next()) |kv| self.destroyEntry(kv.value_ptr.*);
         self.entries.deinit(self.allocator);
+    }
+
+    fn destroyEntry(self: *SegmentReaderCache, entry: *Entry) void {
+        entry.reader.deinit();
+        self.allocator.destroy(entry);
     }
 
     /// Borrow a reader for segment `id`. If absent, opens the file at
@@ -114,7 +121,7 @@ const SegmentReaderCache = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
-        if (self.entries.getPtr(id)) |entry| {
+        if (self.entries.get(id)) |entry| {
             self.tick += 1;
             entry.last_used = self.tick;
             entry.refcount += 1;
@@ -127,20 +134,18 @@ const SegmentReaderCache = struct {
         // map is below capacity.
         try self.evictLruLocked();
 
-        const reader = try segment.SegmentReader.initWithEncryption(self.allocator, path, encryption);
-        errdefer {
-            var r = reader;
-            r.deinit();
-        }
-
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const entry = try self.allocator.create(Entry);
+        errdefer self.allocator.destroy(entry);
         self.tick += 1;
-        try self.entries.put(self.allocator, id, .{
-            .reader = reader,
+        entry.* = .{
+            .reader = try segment.SegmentReader.initWithEncryption(self.allocator, path, encryption),
             .id = id,
             .refcount = 1,
             .last_used = self.tick,
-        });
-        return &self.entries.getPtr(id).?.reader;
+        };
+        self.entries.putAssumeCapacityNoClobber(id, entry);
+        return &entry.reader;
     }
 
     /// Release a previously-acquired reader. Decrements the entry's
@@ -148,37 +153,27 @@ const SegmentReaderCache = struct {
     fn release(self: *SegmentReaderCache, io: std.Io, id: u64) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (self.entries.getPtr(id)) |entry| {
-            if (entry.refcount > 0) entry.refcount -= 1;
+        const entry = self.entries.get(id) orelse return;
+        if (entry.refcount > 0) entry.refcount -= 1;
+        if (entry.retired and entry.refcount == 0) {
+            _ = self.entries.remove(id);
+            self.destroyEntry(entry);
         }
     }
 
-    /// Remove the cached reader for `id` (if any) and close its file.
-    /// MUST only be called when no query is using the entry. Compaction
-    /// calls this AFTER the manifest has been updated to drop the old
-    /// segment — at that point any in-flight query that previously
-    /// snapshotted the old manifest may still be holding a refcount,
-    /// so we honour it by skipping the close (the reader stays live
-    /// until the last release; the slot is reclaimable thereafter via
-    /// the LRU path).
+    /// Drop the cached reader for `id` (if any) and close its file, at
+    /// once or with the last `release`. Compaction and retention call this
+    /// after the manifest no longer lists the segment.
     fn invalidate(self: *SegmentReaderCache, io: std.Io, id: u64) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (self.entries.fetchRemove(id)) |kv| {
-            // If a query is still holding a borrow, we can't close
-            // the file safely — re-insert. The next eviction round
-            // will catch it once the refcount drops to zero.
-            if (kv.value.refcount > 0) {
-                self.entries.put(self.allocator, id, kv.value) catch {
-                    // OOM during reinsert: leak the reader rather than
-                    // close it underneath an in-flight query. This is
-                    // a one-FD leak in a pathological case.
-                };
-                return;
-            }
-            var r = kv.value.reader;
-            r.deinit();
+        const entry = self.entries.get(id) orelse return;
+        if (entry.refcount > 0) {
+            entry.retired = true;
+            return;
         }
+        _ = self.entries.remove(id);
+        self.destroyEntry(entry);
     }
 
     /// Evict the LRU entry (smallest `last_used`) whose refcount is
@@ -191,18 +186,16 @@ const SegmentReaderCache = struct {
         var victim_ts: u64 = std.math.maxInt(u64);
         var it = self.entries.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.refcount != 0) continue;
-            if (kv.value_ptr.last_used < victim_ts) {
-                victim_ts = kv.value_ptr.last_used;
+            const entry = kv.value_ptr.*;
+            if (entry.refcount != 0) continue;
+            if (entry.last_used < victim_ts) {
+                victim_ts = entry.last_used;
                 victim_id = kv.key_ptr.*;
             }
         }
 
         if (victim_id) |id| {
-            if (self.entries.fetchRemove(id)) |kv| {
-                var r = kv.value.reader;
-                r.deinit();
-            }
+            if (self.entries.fetchRemove(id)) |kv| self.destroyEntry(kv.value);
         }
         // No-op if every entry is borrowed: we let the cache exceed
         // its bound temporarily rather than block. The next query
@@ -4081,6 +4074,66 @@ test "SegmentReaderCache: acquire returns the same reader on hit (P-IO-001)" {
     try std.testing.expectEqual(@intFromPtr(a), @intFromPtr(b));
     cache.release(io, 42);
     cache.release(io, 42);
+}
+
+test "SegmentReaderCache: a borrowed reader stays in place while others are added" {
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const path = try segment.segmentPath(allocator, dir, 1);
+    defer allocator.free(path);
+    {
+        var w = try segment.SegmentWriter.init(allocator, path);
+        defer w.deinit();
+        try w.writeBlock(1, &.{.{ .ts = 1, .value = 1 }});
+        try w.sync();
+    }
+    var cache = SegmentReaderCache.init(allocator, 4);
+    defer cache.deinit();
+    const borrowed = try cache.acquire(io, 1, path, null);
+    // More than the capacity: the map grows and the idle ones are evicted.
+    for (2..100) |id| {
+        _ = try cache.acquire(io, id, path, null);
+        if (id % 2 == 0) cache.release(io, id);
+    }
+    try std.testing.expectEqual(borrowed, try cache.acquire(io, 1, path, null));
+    cache.invalidate(io, 1);
+    try std.testing.expect(borrowed.findSeries(1) != null);
+    cache.release(io, 1);
+    cache.release(io, 1);
+    try std.testing.expectEqual(null, cache.entries.get(1));
+}
+
+test "SegmentReaderCache: no allocation failure leaks" {
+    const Case = struct {
+        fn run(allocator: Allocator, path: []const u8) !void {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var cache = SegmentReaderCache.init(allocator, 1);
+            defer cache.deinit();
+            for (1..4) |id| {
+                _ = try cache.acquire(io, id, path, null);
+                if (id != 2) cache.release(io, id);
+            }
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const path = try segment.segmentPath(allocator, dir, 1);
+    defer allocator.free(path);
+    {
+        var w = try segment.SegmentWriter.init(allocator, path);
+        defer w.deinit();
+        try w.writeBlock(1, &.{.{ .ts = 1, .value = 1 }});
+        try w.sync();
+    }
+    try std.testing.checkAllAllocationFailures(allocator, Case.run, .{path});
 }
 
 test "SegmentReaderCache: invalidate closes the entry" {

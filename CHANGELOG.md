@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `flush` returns `FlushFailed` when a segment could not be written, and `appendPoints` returns it when no memtable has room left. The points stay readable and the flush can be retried (SONNY-8466).
 - `Engine.init` starts an empty store only when both manifest slots and all segment files are missing, and returns `ManifestMissing` for segment files without a manifest. A slot that cannot be read fails the open. When one slot is damaged the other is used, `StatsSnapshot.manifest_fallbacks` is 1 and `lastBackgroundError` returns the cause (SONNY-8466).
 - Queries return one point per timestamp, the one written last, whatever its value and whether it is in memory or in a segment. Compaction and WAL replay keep to the same rule. Where an earlier version wrote several points of one timestamp in one flush, the highest value counts (SONNY-8466).
+- Segment readers in use by a query keep their address while the reader cache changes (SONNY-8466).
 - Compaction leaves segments that overlap an unreadable one where they are (SONNY-8466).
 - New segments never take the id of an existing file (SONNY-8466).
 
