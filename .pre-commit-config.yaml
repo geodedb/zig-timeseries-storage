@@ -44,7 +44,7 @@ repos:
 
   # YAML formatting
 - repo: https://github.com/macisamuele/language-formatters-pre-commit-hooks
-  rev: v2.16.0
+  rev: v2.17.0
   hooks:
   - id: pretty-format-yaml
     args: [--autofix, --indent, '2']
@@ -52,7 +52,7 @@ repos:
 
   # Conventional commits
 - repo: https://github.com/commitizen-tools/commitizen
-  rev: v4.20.1
+  rev: v4.21.3
   hooks:
   - id: commitizen
     stages: [commit-msg]
