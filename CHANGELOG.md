@@ -35,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A flush splits a series that has more points than one block holds (SONNY-8466).
 - Readers that start at an indexed block use its offset and its block index. A segment with interleaved series is written without a footer (SONNY-8466).
 - Queries return the points of every series in an encrypted segment, also from files of earlier versions. Points that an application did not get before can appear after the update (SONNY-8466).
+## [0.2.28] - 2026-12-30
+
+### Changed
+
+- Use WAL v0.1.31 for bounded reads during checkpoint compaction.
+  This keeps the Geode storage modules on one revision (SONNY-738).
+  [Review the release changes](https://gitlab.devnw.com/zig/timeseries-storage/-/merge_requests/4).
 
 ## [0.2.27] - 2026-12-21
 
@@ -189,5 +196,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Basic functionality
 - Documentation and examples
 
-[Unreleased]: https://gitlab.com/devnw/zig/timeseries_storage/-/compare/v0.1.0...HEAD
+[Unreleased]: https://gitlab.devnw.com/zig/timeseries-storage/-/compare/v0.2.28...HEAD
+[0.2.28]: https://gitlab.devnw.com/zig/timeseries-storage/-/compare/v0.2.27...v0.2.28
 [0.1.0]: https://gitlab.com/devnw/zig/timeseries_storage/-/releases/v0.1.0
