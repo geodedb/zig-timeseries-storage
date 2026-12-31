@@ -130,6 +130,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wrote it, so an encrypted store does not read back whole under 0.2.27.
   Going back to 0.2.27 brings the faults above back, and its compaction
   rewrites what it misreads. Copy the data directory before the first start.
+## [0.2.28] - 2026-12-30
+
+### Changed
+
+- Use WAL v0.1.31 for bounded reads during checkpoint compaction.
+  This keeps the Geode storage modules on one revision (SONNY-738).
+  [Review the release changes](https://gitlab.devnw.com/zig/timeseries-storage/-/merge_requests/4).
 
 ## [0.2.27] - 2026-12-21
 
@@ -284,5 +291,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Basic functionality
 - Documentation and examples
 
-[Unreleased]: https://gitlab.com/devnw/zig/timeseries_storage/-/compare/v0.1.0...HEAD
+[Unreleased]: https://gitlab.devnw.com/zig/timeseries-storage/-/compare/v0.2.28...HEAD
+[0.2.28]: https://gitlab.devnw.com/zig/timeseries-storage/-/compare/v0.2.27...v0.2.28
 [0.1.0]: https://gitlab.com/devnw/zig/timeseries_storage/-/releases/v0.1.0

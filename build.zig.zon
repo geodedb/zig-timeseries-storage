@@ -1,12 +1,12 @@
 .{
     .name = .timeseries_storage,
-    .version = "0.2.27",
+    .version = "0.2.28",
     .fingerprint = 0x2bf0366724c10ce7,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .wal = .{
-            .url = "git+https://gitlab.devnw.com/zig/wal.git?ref=v0.1.29#a32a1b0499487b100626757362a0d5bbadfea0fb",
-            .hash = "wal-0.1.29-EqPqpqU_CADg34oM95LZCZoofx-a4BG9gKmF-C2P0Wo9",
+            .url = "git+https://gitlab.devnw.com/zig/wal.git?ref=v0.1.31#4c91a0a111552a82918d5fb7c9e803a126a17a76",
+            .hash = "wal-0.1.31-EqPqplhoCAC_XdHdg-pjxBJhBigY0mHRLBy3AGbC9VTG",
         },
         .uuid = .{
             .url = "git+https://gitlab.devnw.com/zig/uuid.git?ref=v0.1.12#b60c9e509c0bb9825032551ecd53523c06139f6f",
