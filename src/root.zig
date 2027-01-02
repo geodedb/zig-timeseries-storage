@@ -49,9 +49,10 @@ pub const migration = @import("migration.zig");
 
 /// Top-level engine type. Construct with `Engine.init(allocator, config, &pool)`.
 pub const Engine = engine.Engine;
+/// A segment `Engine.segmentsSetAside` reports.
+pub const SetAside = engine.SetAside;
 /// Canonical engine configuration. See `engine.EngineConfig` for fields.
 pub const EngineConfig = engine.EngineConfig;
-pub const SetAside = engine.SetAside;
 /// Backwards-compatible alias for `EngineConfig`. New code should use `EngineConfig`.
 pub const Config = engine.EngineConfig;
 
@@ -88,6 +89,15 @@ pub const EngineError = engine.EngineError;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("crypto_backend_smoke_test.zig");
+    _ = @import("timestamp_format_test.zig");
+    _ = @import("flush_durability_test.zig");
+    _ = @import("encrypted_query_test.zig");
+    _ = @import("store_open_test.zig");
+    _ = @import("newest_wins_test.zig");
+    _ = @import("wal_failure_test.zig");
+    _ = @import("pool_shutdown_test.zig");
+    _ = @import("segment_layout_test.zig");
+    _ = @import("backup_consistency_test.zig");
 }
 
 test "root: named error sets are reachable and well-formed" {

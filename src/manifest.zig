@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const limits = @import("limits.zig");
 const crypto_backend = @import("crypto_backend");
 const fs_perm = @import("fs_perm.zig");
+const fs_sync = @import("fs_sync.zig");
 // fips-exempt: non-security — CRC32 manifest framing checksum, not
 // adversary-resistant integrity (AES-GCM tag covers that).
 const Crc32 = std.hash.crc.Crc32Iscsi;
@@ -74,6 +75,9 @@ pub const ManifestError = error{
     InvalidData,
     /// No on-disk manifest slot loaded cleanly.
     NoManifest,
+    /// The data directory has segment files but no manifest slot, and the
+    /// WAL does not reach back to the first record.
+    ManifestMissing,
     /// Encrypted (TSMNF002) manifest opened without a key, opened
     /// with the wrong key, or its AES-GCM tag check failed. Closes
     /// GAP-0001 (manifest TDE).
@@ -186,8 +190,10 @@ pub const Snapshot = struct {
 /// (rename never happened) or fully updated. Each file ends with a
 /// CRC32 (Castagnoli, ISCSI variant) over the preceding bytes; on
 /// load both slots are CRC-verified and the slot with the higher
-/// `counter` wins. If both slots fail to load (missing or corrupted)
-/// the engine starts from an empty manifest.
+/// `counter` wins. When both slots are missing the manifest is new and
+/// empty. When one is damaged the other one is used and the error is
+/// kept in `fallback_error`; any other failure to read a slot, or two
+/// damaged slots, fail the open.
 ///
 /// This dual-file ping-pong is intentional: a single-file atomic
 /// rename is enough for atomicity, but two slots additionally protect
@@ -221,6 +227,11 @@ pub const Manifest = struct {
     /// keyed and unkeyed opens is rejected with
     /// `UnexpectedPlaintextManifest` / `DecryptionFailed`.
     encryption_key: ?[32]u8 = null,
+    /// Neither slot existed when this manifest was opened.
+    is_new: bool = false,
+    /// What was wrong with the slot that was passed over because it is
+    /// damaged. That slot may have been the newer one.
+    fallback_error: ?anyerror = null,
     /// Atomic pointer to the current immutable snapshot of the
     /// segment list + counters. Readers atomically load it and bump
     /// the refcount; writers stage a new `*Snapshot` and swap. The
@@ -314,45 +325,48 @@ pub const Manifest = struct {
             }
         }
 
-        // Mixed-mode / wrong-key detection: if either slot was
-        // present-but-rejected (not just FileNotFound), and the OTHER
-        // slot did not load cleanly either, the engine must NOT silently
-        // start fresh — that would mask a tampered or wrong-key open
-        // and let the operator accidentally clobber the real manifest
-        // on the next save.
-        if (a == null and b == null) {
-            // If either error is a hard security failure, surface it.
-            for ([_]?anyerror{ err_a, err_b }) |maybe_err| {
-                if (maybe_err) |e| switch (e) {
-                    error.DecryptionFailed,
-                    error.UnexpectedPlaintextManifest,
-                    error.ChecksumMismatch,
-                    error.InvalidMagic,
-                    error.ManifestTooLarge,
-                    error.InvalidData,
-                    => return e,
-                    else => {},
-                };
+        // One damaged slot is what the second one is for. A slot that
+        // could not be read says nothing about its contents, and with no
+        // other slot there is nothing to fall back to.
+        const failed: ?anyerror = if (err_a) |e| e else err_b;
+        if (failed) |first| {
+            const unreadable: ?anyerror = for ([_]?anyerror{ err_a, err_b }) |maybe_err| {
+                if (maybe_err) |e| if (!isSlotDamage(e)) break e;
+            } else null;
+            if (unreadable != null or (a == null and b == null)) {
+                if (a) |*ma| ma.segments.deinit(allocator);
+                if (b) |*mb| mb.segments.deinit(allocator);
+                return if (unreadable) |e| e else first;
             }
-            // Otherwise both slots were genuinely missing
-            // (FileNotFound) — fall through to empty manifest.
         }
 
-        // Pick the higher-counter slot and free the segment list owned
-        // by the loser. Previously the loser's `segments` ArrayList
-        // leaked because `selectManifest` returned the winner by value
-        // and the loser was dropped on the floor.
-        var m = selectManifest(a, b) catch Manifest{};
-        if (a) |*ma| {
-            if (ma.counter != m.counter) ma.segments.deinit(allocator);
+        // The higher counter wins, `a` on a tie; the other list is freed.
+        var m = selectManifest(a, b) catch Manifest{ .is_new = true };
+        if (a != null and b != null) {
+            const loser = if (a.?.counter >= b.?.counter) &b.? else &a.?;
+            loser.segments.deinit(allocator);
         }
-        if (b) |*mb| {
-            if (mb.counter != m.counter) mb.segments.deinit(allocator);
-        }
+        m.fallback_error = failed;
         m.allocator = allocator;
         m.data_dir = data_dir;
         m.encryption_key = encryption_key;
         return m;
+    }
+
+    /// Whether `err` says that a slot was read and its contents are bad.
+    fn isSlotDamage(err: anyerror) bool {
+        return switch (err) {
+            error.InvalidMagic,
+            error.ChecksumMismatch,
+            error.FileTooSmall,
+            error.UnexpectedEndOfFile,
+            error.ManifestTooLarge,
+            error.InvalidData,
+            error.DecryptionFailed,
+            error.UnexpectedPlaintextManifest,
+            => true,
+            else => false,
+        };
     }
 
     pub fn deinit(self: *Manifest) void {
@@ -798,6 +812,8 @@ pub const Manifest = struct {
         else
             try allocator.dupe(u8, plaintext);
         defer allocator.free(final_bytes);
+        // The reader's limit, which is reached before MAX_SEGMENTS_PER_MANIFEST.
+        if (final_bytes.len > limits.MAX_MANIFEST_SIZE) return error.ManifestTooLarge;
 
         const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
         defer allocator.free(tmp_path);
@@ -810,6 +826,9 @@ pub const Manifest = struct {
         try tmp_file.sync(io);
 
         try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
+        // Without this the rename may not survive a power loss, while the
+        // WAL records behind the new checkpoint are already trimmed.
+        try fs_sync.syncDirPath(std.fs.path.dirname(path) orelse "");
     }
 
     pub fn readFromFile(allocator: Allocator, path: []const u8) !?Manifest {

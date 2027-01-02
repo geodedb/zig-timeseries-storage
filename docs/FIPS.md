@@ -27,8 +27,8 @@ private `build_options`, resolved separately as dependency modules.
 | Site | Primitive | Seam call |
 |------|-----------|-----------|
 | `src/segment.zig` block nonce | per-block random nonce | `crypto_backend.Csprng.bytes` |
-| `src/segment.zig` block encrypt | TSSEG003 block AES-256-GCM seal | `crypto_backend.Aead.seal(.aes_256_gcm, …)` |
-| `src/segment.zig` block decrypt | TSSEG003 block AES-256-GCM open | `crypto_backend.Aead.open(.aes_256_gcm, …)` |
+| `src/segment.zig` block encrypt | TSSEG005 block AES-256-GCM seal | `crypto_backend.Aead.seal(.aes_256_gcm, …)` |
+| `src/segment.zig` block decrypt | TSSEG003/TSSEG005 block AES-256-GCM open | `crypto_backend.Aead.open(.aes_256_gcm, …)` |
 | `src/manifest.zig` `wrapEncrypted` nonce | per-manifest random nonce | `crypto_backend.Csprng.bytes` |
 | `src/manifest.zig` `wrapEncrypted` | TSMNF002 manifest AES-256-GCM seal | `crypto_backend.Aead.seal(.aes_256_gcm, …)` |
 | `src/manifest.zig` `unwrapEncrypted` | TSMNF002 manifest AES-256-GCM open | `crypto_backend.Aead.open(.aes_256_gcm, …)` |
@@ -38,7 +38,7 @@ private `build_options`, resolved separately as dependency modules.
 
 | Site | Reason |
 |------|--------|
-| `src/segment.zig` `Crc32C` | CRC32C per-block framing checksum for plaintext (TSSEG002); encrypted blocks use the AES-GCM tag |
+| `src/segment.zig` `Crc32C` | CRC32C per-block framing checksum for plaintext (TSSEG002/TSSEG004); encrypted blocks use the AES-GCM tag |
 | `src/segment.zig` / `src/manifest.zig` `Aes256Gcm` aliases | compile-time nonce/tag sizes only; AEAD goes through the seam |
 | `src/manifest.zig` `Crc32` framing checksum | CRC32 manifest framing checksum, not adversary-resistant integrity (AES-GCM tag covers that) |
 

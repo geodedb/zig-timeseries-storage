@@ -88,6 +88,9 @@ pub inline fn shardIndex(id: types.SeriesId) usize {
 /// `getSortedPoints` — each shard mutex covers exactly the state it
 /// guards. Bulk operations (`ensureAllSorted`, `clear`, `deinit`)
 /// lock every shard in shard-index order to avoid deadlock.
+///
+/// Points with the same timestamp are kept in the order of their arrival;
+/// the last one counts.
 pub const Memtable = struct {
     allocator: Allocator,
     shards: [NUM_SHARDS]Shard,
@@ -198,23 +201,10 @@ pub const Memtable = struct {
         }
     }
 
+    /// Points with the same timestamp stay in the order of their arrival,
+    /// so every sort here is a stable one.
     fn lessThan(_: void, a: types.Point, b: types.Point) bool {
         return a.ts < b.ts;
-    }
-
-    /// Sort by timestamp and keep the last write of each. The sort is stable,
-    /// so writes of one timestamp are still in the order they arrived.
-    fn sortKeepingNewest(entry: anytype) void {
-        const items = entry.points.items;
-        std.mem.sort(types.Point, items, {}, lessThan);
-        var n: usize = 0;
-        for (items) |point| {
-            if (n > 0 and items[n - 1].ts == point.ts) n -= 1;
-            items[n] = point;
-            n += 1;
-        }
-        entry.points.shrinkRetainingCapacity(n);
-        entry.sorted = true;
     }
 
     /// Append `points` to the per-series list. If the incoming batch
@@ -251,14 +241,14 @@ pub const Memtable = struct {
 
         var batch_sorted = true;
         for (1..points.len) |i| {
-            if (!lessThan({}, points[i - 1], points[i])) {
+            if (lessThan({}, points[i], points[i - 1])) {
                 batch_sorted = false;
                 break;
             }
         }
 
         const can_append_in_order = batch_sorted and (existing_len == 0 or
-            lessThan({}, entry.points.items[existing_len - 1], points[0]));
+            !lessThan({}, points[0], entry.points.items[existing_len - 1]));
 
         try entry.points.appendSlice(self.allocator, points);
         _ = self.point_count.fetchAdd(points.len, .release);
@@ -321,7 +311,8 @@ pub const Memtable = struct {
         defer shard.mu.unlock(io);
         if (shard.series.getPtr(id)) |entry| {
             if (!entry.sorted) {
-                sortKeepingNewest(entry);
+                std.sort.block(types.Point, entry.points.items, {}, lessThan);
+                entry.sorted = true;
             }
             try out.appendSlice(out_alloc, entry.points.items);
         }
@@ -343,7 +334,8 @@ pub const Memtable = struct {
             var it = shard.series.valueIterator();
             while (it.next()) |entry| {
                 if (!entry.sorted) {
-                    sortKeepingNewest(entry);
+                    std.sort.block(types.Point, entry.points.items, {}, lessThan);
+                    entry.sorted = true;
                 }
             }
         }

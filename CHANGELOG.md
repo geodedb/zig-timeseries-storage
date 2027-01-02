@@ -7,129 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- Compaction no longer drops data when a block cannot be decoded. It now fails,
-  returns the error to the caller, keeps every input segment and the manifest as
-  they were, and removes its partial output. The damaged segment is logged and
-  left out of later compactions until the engine is opened again, so the other
-  segments go on compacting and ingest is not affected.
-  Every failure to read an input counts as damage, except a shortage of memory,
-  space or descriptors, an I/O or permission error, a busy device and
-  cancellation.
-- `error.DecryptionFailed`, `error.CorruptData`, `error.EndOfStream` and
-  `error.BlockTooLarge` and `error.UnexpectedEOF` count as segment integrity
-  failures. A block that ends
-  before its last point is damage like any other.
-- In an encrypted segment holding several series, only the first one in the
-  file could be read through the footer index; the others answered
-  `error.DecryptionFailed`. No data was lost: such files, including those
-  written by 0.2.27, read correctly without being rewritten.
-- After a reopen with unflushed records, appends were numbered from the last
-  checkpoint instead of the end of the WAL. A flush in that session left later
-  records numbered below the checkpoint, and the next open skipped them.
-  Records are now replayed by their position in the WAL, and numbering goes on
-  above both the WAL and the manifest. In a store already in this state, the
-  first open recovers the skipped records that are still in the WAL, those
-  appended since its last flush. Points a later flush had passed are gone.
-- A segment that could not be read (permissions, an I/O error) made every
-  compaction fail for good. After three failures in a row it is now set aside,
-  tried again every 16 flushes, and listed by `segmentsSetAside` and counted
-  in `segments_set_aside`, as damaged segments are.
-- A segment file cut between two blocks, or one where a bit changed in the
-  series id of an encrypted block, was read and compacted as if it were whole:
-  points disappeared or moved to another series. Each segment is now checked
-  against its footer and the manifest's point count when it is opened and
-  before it is compacted; a difference fails the query or the compaction with
-  `error.CorruptData` and the file is kept.
-- Of two writes of one timestamp in a series, reads returned both until a
-  compaction, which then kept the larger value. The newest write now wins in
-  queries, flushes and compaction, also after a restart. `MergeIterator` returns
-  one point per timestamp, from the last-added iterator, counts the others in
-  `superseded`, and compaction no
-  longer lets an older segment's copy pass a newer one by taking a new id.
-  Data already stored: between segments the order is known from level and id,
-  except where an earlier compaction has merged them out of that order. Within
-  one block written before this version, copies of a timestamp are stored by
-  value, so which was written last cannot be known; the larger is returned, as
-  compaction kept it. A block whose timestamps cannot be trusted keeps every
-  point, neither hiding one of another source nor hidden by it; compaction
-  leaves it as it is. `SegmentIterator`, which reads a segment file as stored,
-  returns every copy a block holds.
-- A merged segment could outrank a flush that had not published yet, and keep an
-  old value for good. A segment newer than one set aside, and sharing part of
-  its time range, no longer holds the rest back: the rest is compacted as
-  usual. When nothing else is left, such segments are merged once at level 0,
-  after a running flush, and not rewritten again.
-- Retention removed a segment although an older segment that overlaps it
-  stayed, which brought back the values it had replaced. It is now kept until
-  the older one expires too.
-- `backup.snapshot` copied the files while appends, flushes, compaction and
-  retention went on, so a copy could miss points or fail to open. Compaction
-  and retention now wait for the copy; appends and queries wait only while the
-  WAL, the manifest and the newest segments are copied.
-- A flush that failed (no space, an fsync error, no memory) discarded its
-  memtable, and the next flush took the checkpoint past it: the points were
-  gone. `flush` also reported success. The memtable now stays readable and is
-  retried, `flush` returns the error, and while the retry fails `appendPoints`
-  refuses further points once the memtable is full.
-- A point appended while a flush was running could be lost. The flush took
-  its WAL checkpoint after writing the segment, so it covered records whose
-  points were only in the new memtable: a crash or a clean close (which does
-  not flush that memtable) dropped them. The checkpoint is now taken when the
-  memtable is swapped out.
-- A block of an encrypted segment that failed to decode after decryption
-  released its buffer twice, which could stop the process.
-- A delta-of-delta of exactly 64, 256 or 2048 was read back negative, moving
-  that timestamp and every later one in the block. Blocks still as a flush wrote
-  them now read correctly. **Blocks that 0.2.27 has compacted since keep the
-  wrong timestamps for good**: compaction wrote the misread values back.
-- A delta-of-delta outside 32 bits (with millisecond timestamps, a change of
-  step of more than about 24.8 days) was stored truncated. A series now starts
-  a new block at such a point. **Blocks already written this way are not
-  repaired, apart from the case below: they read with wrong timestamps from
-  that point to the end of the block, and no error says so.** The only source
-  for the right values is a copy from before.
-- One such case is repaired when read, and written correctly by compaction: a
-  block with exactly one step backwards, no step forwards of 2^32 or more, and
-  a header maximum 2^32 past its last timestamp, which is what a single gap of 2^31 to 2^32 - 1 (with
-  milliseconds, 24.8 to 49.7 days) leaves. Other blocks whose timestamps are
-  out of order or disagree with their header are read as before, logged once
-  as "timestamps cannot be trusted" with series and segment, and counted in
-  `untrusted_blocks`. They are found when a query or a compaction reads them.
-- Timestamps near the limits of `i64` overflowed in the encoder.
-- A flush of more than 65,536 points of one series failed, which the default
-  memtable size allows. The series is now written as several blocks.
-
-### Known limitations
-
-- The authentication tag of an encrypted block does not cover its header. The
-  segment checks above do not notice blocks other than a series' first
-  exchanging series ids, altered timestamp bounds in a header (a range query
-  can then leave the block out), or a cut segment whose point count the
-  manifest does not know. Follow-up: bind the header into the tag in a new
-  segment format.
-- While a segment is set aside, segments that share part of its time range and
-  are newer are merged only once, at level 0. When every flush does, level 0
-  grows by one segment per two full flushes for as long as it stays set aside,
-  and smaller flushes are rewritten until a merged segment is larger than a
-  memtable.
-
 ### Changed
 
-- Compaction treats a block whose decoded timestamps or count differ from its
-  header as damaged and keeps the segment, so that a truncated block is not
-  rewritten: its header is what still records the true range.
-- The decoder answers `error.CorruptData` for a code no encoder writes. Steps
-  past the `i64` limits still wrap, as 0.2.27 stored them.
+- New segments use the magics TSSEG004 (plaintext) and TSSEG005 (encrypted) with a block encoding that represents every 64-bit timestamp. TSSEG002 and TSSEG003 segments stay readable; earlier versions refuse the new files. Blocks whose timestamps contradict their header return `LegacyTimestampMismatch` or `BlockCorrupted` (SONNY-8466).
+- Timestamps in TSSEG001 to TSSEG003 blocks are restored where only one solution exists. Compaction leaves out a segment it cannot decode and merges the others. `EngineConfig.legacy_timestamps = .as_decoded` returns unrepairable points as decoded, counted in `StatsSnapshot.legacy_blocks_as_decoded` (SONNY-8466).
+- `flush` returns `FlushFailed` when a segment could not be written, and `appendPoints` returns it when no memtable has room left. The points stay readable and the flush can be retried (SONNY-8466).
+- `Engine.init` starts an empty store only when both manifest slots and all segment files are missing, and returns `ManifestMissing` for segment files without a manifest. A slot that cannot be read fails the open. When one slot is damaged the other is used, `StatsSnapshot.manifest_fallbacks` is 1 and `lastBackgroundError` returns the cause (SONNY-8466).
+- Queries return one point per timestamp, the one written last, whatever its value and whether it is in memory or in a segment. Compaction and WAL replay keep to the same rule. Where an earlier version wrote several points of one timestamp in one flush, the highest value counts (SONNY-8466).
+- Segment readers in use by a query keep their address while the reader cache changes (SONNY-8466).
+- The footer migration checks the blocks of a segment and writes a footer only where nothing but a partial footer follows them. It returns `SegmentCorrupted` for other files and leaves them unchanged. `migrateSegment` replaces its destination at the end, also when that is the source (SONNY-8466).
+- Segments with a partial or damaged footer are read without it. Compaction leaves out a damaged segment and merges the others (SONNY-8466).
+- A new store gets a random identity in `ts.uuid` and its manifests. Existing stores keep theirs. An earlier version opens a new store once it has a manifest, that is after its first flush or sync (SONNY-8466).
+- `wal_recovery = .salvage` drops a segment only when it is missing or damaged; any other error fails the open. `.fail_closed` returns `InvalidFormat` for a WAL record with a malformed payload (SONNY-8466).
+- `backup.snapshot` copies one consistent state of an engine in use, with every point appended before the call, and syncs the files and the directory. `Engine.holdFiles` and `releaseFiles` give the same to callers that copy the files themselves (SONNY-8466).
+- `backup.restore` returns `InvalidBackupSource` for a directory without a manifest or with a damaged manifest slot. `backup.restoreWithKey` restores an encrypted store (SONNY-8466).
+- Compaction leaves segments that overlap an unreadable one where they are (SONNY-8466).
+- New segments never take the id of an existing file (SONNY-8466).
 
-### Upgrading
+### Fixed
 
-- The on-disk format is unchanged: 0.2.27 opens a store written by this version.
-  It reads only the first series of an encrypted segment, whichever version
-  wrote it, so an encrypted store does not read back whole under 0.2.27.
-  Going back to 0.2.27 brings the faults above back, and its compaction
-  rewrites what it misreads. Copy the data directory before the first start.
+- Queries verify a block before they skip it because of its header, and return an error for a damaged one (SONNY-8466).
+- `pruneExpired` waits for a running compaction. In strict mode concurrent appends to one series are checked in the order in which they are written. A manifest above the size limit of the reader is not written (SONNY-8466).
+- New segments, manifests and WAL files, and a shortened WAL, are followed by an fsync of their directory (SONNY-8466).
+- `deinit`, `flush` and `compactAll` return when the thread pool was shut down with `cancel_pending` before a queued flush or compaction ran. Such a flush returns `FlushFailed`, `lastBackgroundError` returns `TaskCancelled`, and the points stay in the WAL (SONNY-8466).
+- The WAL checkpoint of a flush covers exactly the points in its segment, also across restarts (SONNY-8466).
+- Compaction and segment readers release everything they hold when an allocation fails (SONNY-8466).
+- A flush splits a series that has more points than one block holds (SONNY-8466).
+- Readers that start at an indexed block use its offset and its block index. A segment with interleaved series is written without a footer (SONNY-8466).
+- Queries return the points of every series in an encrypted segment, also from files of earlier versions. Points that an application did not get before can appear after the update (SONNY-8466).
+- A segment file cut between two blocks, or one where the series id in the header of an encrypted block changed, was read and compacted as if it were whole. Each segment is now checked against its footer and the manifest's point count when it is opened and before it is compacted; a difference is an error and the file is kept (SONNY-8466).
+- `error.BlockTooLarge`, `error.EndOfStream`, `error.UnexpectedEOF`, `error.DecryptionFailed` and `error.UnexpectedPlaintextSegment` count as segment integrity failures (SONNY-8466).
+- A segment the system cannot read (permissions, an I/O error) made every compaction fail. After three failures it is now left out and tried again every 16 flushes. `Engine.segmentsSetAside` lists it and damaged segments, and `StatsSnapshot.segments_set_aside` counts them (SONNY-8466).
+- Retention removed a segment although an older one it overlaps stayed, which could bring back values it had replaced. It is now kept until the older one expires too (SONNY-8466).
 ## [0.2.28] - 2026-12-30
 
 ### Changed

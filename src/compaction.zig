@@ -35,13 +35,8 @@ const BlockStreamIterator = struct {
     block_idx: usize = 0,
     current_points: []types.Point = &[_]types.Point{},
     pos: usize = 0,
-    /// Why the stream ended early, and on which input. `PointIterator`
-    /// cannot carry it, so the merge looks here when it is done.
+    /// Set when a block could not be decoded and the stream ended early.
     failed: ?anyerror = null,
-    failed_input: usize = 0,
-    /// The failure is a block that does not read back as its header records.
-    mismatch: bool = false,
-    mismatch_offset: u64 = 0,
 
     fn next(self: *BlockStreamIterator) ?types.Point {
         while (true) {
@@ -63,31 +58,15 @@ const BlockStreamIterator = struct {
             const blk = self.blocks[self.block_idx];
             self.block_idx += 1;
             self.current_points = blk.block.decodePoints(self.allocator) catch |err| {
+                // The PointIterator interface cannot carry an error:
+                // end the stream here. `compactOneSeries` checks
+                // `failed` and aborts, because the engine deletes the
+                // input segments after a successful compaction.
                 self.failed = err;
-                self.failed_input = blk.file_index;
                 return null;
             };
-            if (!matchesHeader(self.current_points, blk.block.header.stats)) {
-                self.mismatch = true;
-                self.mismatch_offset = blk.block.header_offset;
-                self.failed = error.BlockCorrupted;
-                self.failed_input = blk.file_index;
-                return null;
-            }
             self.pos = 0;
         }
-    }
-
-    /// False for a block written with a truncated gap, whose header is what
-    /// can still repair it: it must not be rewritten.
-    fn matchesHeader(points: []const types.Point, stats: anytype) bool {
-        var lowest: i64 = std.math.maxInt(i64);
-        var highest: i64 = std.math.minInt(i64);
-        for (points) |p| {
-            lowest = @min(lowest, p.ts);
-            highest = @max(highest, p.ts);
-        }
-        return points.len == stats.count and lowest == stats.min_ts and highest == stats.max_ts;
     }
 
     fn deinit(self: *BlockStreamIterator) void {
@@ -136,8 +115,8 @@ pub const CompactionEncryption = struct {
 /// `compactSegments` takes a list of input segment paths and an output
 /// segment path. For each `SeriesId` present in any input segment, it
 /// streams the per-series blocks through a `MergeIterator`, dedupes
-/// same-timestamp entries (the newest write; see `MergeIterator`'s
-/// ordering contract), accumulates into a
+/// same-timestamp entries (the newest wins, so the inputs are listed
+/// from the oldest to the newest), accumulates into a
 /// block-sized buffer, and emits an output block when the buffer
 /// fills (or the input is exhausted for that series).
 ///
@@ -151,66 +130,15 @@ pub const Compactor = struct {
     allocator: Allocator,
     pool: *thread_pool.ThreadPool,
     target_block_points: usize = DEFAULT_TARGET_BLOCK_POINTS,
-    /// The input that made the last merge fail, when damage did.
-    damaged: ?Damage = null,
-    /// The input that could not be read, when that was not damage.
-    unreadable: ?usize = null,
-    /// The manifest's point count for each input, in order; 0 or absent when
+    /// Index of the input that is damaged or could not be decoded, set
+    /// when a compaction fails for that reason. Repeating it fails again.
+    unreadable_input: ?usize = null,
+    /// Index of the input the system failed to read. A later attempt may
+    /// succeed.
+    failed_input: ?usize = null,
+    /// The manifest's point count of each input, in order; 0 or absent when
     /// unknown.
     input_points: []const u64 = &.{},
-
-    pub const Damage = struct {
-        /// Index into `input_paths`.
-        input: usize,
-        /// Null when the fault is outside any one series.
-        series_id: ?types.SeriesId,
-        /// The block decodes, but not to what its header records, as an
-        /// older version left a block with a long gap.
-        mismatch: bool = false,
-        offset: u64 = 0,
-    };
-
-    /// Whether `err`, met while reading an input, means that the same input
-    /// will fail again. Only failures of the machine are named; anything else
-    /// is damage, so that an unforeseen error is not retried without end with
-    /// every other segment held up behind it. Being wrong that way round only
-    /// leaves one segment unmerged until the engine is opened again.
-    pub fn isDamage(err: anyerror) bool {
-        return switch (err) {
-            error.OutOfMemory,
-            error.SystemResources,
-            error.NoSpaceLeft,
-            error.DiskQuota,
-            error.ProcessFdQuotaExceeded,
-            error.SystemFdQuotaExceeded,
-            error.InputOutput,
-            error.AccessDenied,
-            error.PermissionDenied,
-            error.DeviceBusy,
-            error.FileBusy,
-            error.WouldBlock,
-            error.Canceled,
-            => false,
-            else => true,
-        };
-    }
-
-    /// Record which input `err` is about. Shortages of memory, space or
-    /// descriptors are about none.
-    fn blame(self: *Compactor, input: usize, series_id: ?types.SeriesId, err: anyerror) void {
-        if (isDamage(err)) {
-            self.damaged = .{ .input = input, .series_id = series_id };
-        } else switch (err) {
-            error.InputOutput,
-            error.AccessDenied,
-            error.PermissionDenied,
-            error.DeviceBusy,
-            error.FileBusy,
-            error.WouldBlock,
-            => self.unreadable = input,
-            else => {},
-        }
-    }
 
     pub fn init(allocator: Allocator, pool: *thread_pool.ThreadPool) Compactor {
         return .{
@@ -249,22 +177,24 @@ pub const Compactor = struct {
             readers.deinit(self.allocator);
         }
 
+        try readers.ensureTotalCapacity(self.allocator, input_paths.len);
         for (input_paths, 0..) |path, i| {
             const in_enc: ?segment.EncryptionContext = if (encryption) |e| e.inputs[i] else null;
             const reader = segment.SegmentReader.initWithEncryption(self.allocator, path, in_enc) catch |err| {
-                self.blame(i, null, err);
+                self.noteUnreadable(i, err);
                 return err;
             };
-            try readers.append(self.allocator, reader);
-            const points = if (i < self.input_points.len) self.input_points[i] else 0;
-            readers.items[i].verify(self.allocator, points) catch |err| {
-                self.blame(i, null, err);
+            readers.appendAssumeCapacity(reader);
+            const expected = if (i < self.input_points.len) self.input_points[i] else 0;
+            readers.items[i].verify(expected) catch |err| {
+                self.noteUnreadable(i, err);
                 return err;
             };
         }
 
         // Map SeriesId -> list of BlockInfo. Each entry retains its
-        // input segment index: the inputs come oldest writes first.
+        // input segment index: `MergeIterator` needs the streams from the
+        // oldest to the newest.
         var series_blocks = std.AutoHashMap(types.SeriesId, std.ArrayList(BlockInfo)).init(self.allocator);
         defer {
             var it = series_blocks.valueIterator();
@@ -277,7 +207,7 @@ pub const Compactor = struct {
         for (readers.items, 0..) |*r, i| {
             var block_it = r.iterator();
             while (block_it.next() catch |err| {
-                self.blame(i, null, err);
+                self.noteUnreadable(i, err);
                 return err;
             }) |blk| {
                 const gop = try series_blocks.getOrPut(blk.header.series_id);
@@ -305,6 +235,31 @@ pub const Compactor = struct {
         return total_points;
     }
 
+    /// Remember the input when `err` comes from its content, which a
+    /// repetition finds again, and not from the system.
+    fn noteUnreadable(self: *Compactor, input: usize, err: anyerror) void {
+        switch (err) {
+            error.LegacyTimestampMismatch,
+            error.BlockCorrupted,
+            error.BlockTooLarge,
+            error.EndOfStream,
+            error.UnexpectedEOF,
+            error.DecryptionFailed,
+            error.UnexpectedPlaintextSegment,
+            error.InvalidMagic,
+            error.InvalidFile,
+            => self.unreadable_input = input,
+            error.InputOutput,
+            error.AccessDenied,
+            error.PermissionDenied,
+            error.DeviceBusy,
+            error.FileBusy,
+            error.WouldBlock,
+            => self.failed_input = input,
+            else => {},
+        }
+    }
+
     /// Stream-compact one series. Allocates one `BlockStreamIterator`
     /// per input segment that has any block for `series_id`, wires
     /// them into a `MergeIterator`, and emits output blocks of at
@@ -319,8 +274,6 @@ pub const Compactor = struct {
         if (blocks.len == 0) return 0;
 
         // Partition blocks by file_index to preserve per-stream ordering.
-        // MergeIterator keeps the point of the last-added stream, so streams
-        // are added in file_index order, oldest writes first.
         var per_file = std.AutoHashMap(usize, std.ArrayList(BlockInfo)).init(self.allocator);
         defer {
             var pf_it = per_file.valueIterator();
@@ -349,16 +302,18 @@ pub const Compactor = struct {
             if (k.* > max_file_idx) max_file_idx = k.*;
         }
 
-        // Ascending file_index: a newer segment is added later.
+        // Ascending file_index is oldest to newest, the order in which
+        // MergeIterator takes its streams.
         var file_idx: usize = 0;
         while (file_idx <= max_file_idx) : (file_idx += 1) {
             const list = per_file.get(file_idx) orelse continue;
+            try stream_iters.ensureUnusedCapacity(self.allocator, 1);
             const si = try self.allocator.create(BlockStreamIterator);
             si.* = .{
                 .allocator = self.allocator,
                 .blocks = list.items,
             };
-            try stream_iters.append(self.allocator, si);
+            stream_iters.appendAssumeCapacity(si);
         }
 
         // ENT-001: K is known up-front here — one input stream per
@@ -394,11 +349,7 @@ pub const Compactor = struct {
 
         for (stream_iters.items) |si| {
             const err = si.failed orelse continue;
-            self.blame(si.failed_input, series_id, err);
-            if (self.damaged) |*d| {
-                d.mismatch = si.mismatch;
-                d.offset = si.mismatch_offset;
-            }
+            self.noteUnreadable(si.blocks[0].file_index, err);
             return err;
         }
 
@@ -585,83 +536,35 @@ test "Compactor: dedup collapses same-timestamp entries" {
     try std.testing.expectEqual(@as(usize, 1), total_points);
 }
 
-fn damageBlock(path: []const u8, series_id: types.SeriesId, nth: usize) !void {
-    var reader = try segment.SegmentReader.init(std.testing.allocator, path);
-    defer reader.deinit();
-    var it = reader.iterator();
-    var seen: usize = 0;
-    const offset = while (try it.next()) |blk| {
-        if (blk.header.series_id != series_id) continue;
-        if (seen == nth) break blk.data_offset;
-        seen += 1;
-    } else return error.NoSuchBlock;
-    const io = std.testing.io;
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
-    defer file.close(io);
-    var byte: [1]u8 = undefined;
-    _ = try file.readPositionalAll(io, &byte, offset);
-    byte[0] ^= 0xff;
-    try file.writePositionalAll(io, &byte, offset);
-}
+test "Compactor: no allocation failure leaks or goes unreported" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const path = try tmp_dir.dir.realPathFileAlloc(std.Io.Threaded.global_single_threaded.io(), ".", allocator);
+    defer allocator.free(path);
 
-test "Compactor: a damaged block fails the merge and names the series and input" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [2][128]u8 = undefined;
-    const in = try std.fmt.bufPrint(&buf[0], ".zig-cache/tmp/{s}/1.tsseg", .{&tmp.sub_path});
-    const out = try std.fmt.bufPrint(&buf[1], ".zig-cache/tmp/{s}/2.tsseg", .{&tmp.sub_path});
-    {
-        var w = try segment.SegmentWriter.init(a, in);
+    var paths: [2][]const u8 = undefined;
+    var made: usize = 0;
+    defer for (paths[0..made]) |p| allocator.free(p);
+    for (&paths, 1..) |*p, id| {
+        p.* = try segment.segmentPath(allocator, path, id);
+        made += 1;
+        var w = try segment.SegmentWriter.init(allocator, p.*);
         defer w.deinit();
-        try w.writeBlock(10, &.{ .{ .ts = 1, .value = 1 }, .{ .ts = 2, .value = 2 } });
-        try w.writeBlock(10, &.{ .{ .ts = 3, .value = 3 }, .{ .ts = 4, .value = 4 } });
-        try w.writeBlock(10, &.{ .{ .ts = 5, .value = 5 }, .{ .ts = 6, .value = 6 } });
-        try w.writeBlock(20, &.{.{ .ts = 1, .value = 1 }});
-    }
-    try damageBlock(in, 10, 1);
-
-    var pool = try thread_pool.ThreadPool.init(a, .{ .max_threads = 1 });
-    defer pool.deinit();
-    var compactor = Compactor.init(a, &pool);
-    try std.testing.expectError(error.BlockCorrupted, compactor.compactSegments(&.{in}, out));
-    try std.testing.expectEqual(@as(?types.SeriesId, 10), compactor.damaged.?.series_id);
-    try std.testing.expectEqual(@as(usize, 0), compactor.damaged.?.input);
-}
-
-test "Compactor: only failures of the machine are not damage" {
-    for ([_]anyerror{ error.OutOfMemory, error.NoSpaceLeft, error.ProcessFdQuotaExceeded, error.InputOutput, error.Canceled }) |err| {
-        try std.testing.expect(!Compactor.isDamage(err));
-    }
-    for ([_]anyerror{ error.BlockCorrupted, error.DecryptionFailed, error.EndOfStream, error.NotYetThoughtOf }) |err| {
-        try std.testing.expect(Compactor.isDamage(err));
-    }
-}
-
-// A block whose points disagree with its header was written with a truncated
-// gap. The header is what repairs it, so it must not be rewritten.
-test "Compactor: a block that decodes past its header is kept, not rewritten" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [2][128]u8 = undefined;
-    const in = try std.fmt.bufPrint(&buf[0], ".zig-cache/tmp/{s}/1.tsseg", .{&tmp.sub_path});
-    const out = try std.fmt.bufPrint(&buf[1], ".zig-cache/tmp/{s}/2.tsseg", .{&tmp.sub_path});
-    const enc: segment.EncryptionContext = .{ .key = [_]u8{7} ** 32, .graph_uuid = [_]u8{5} ** 16, .segment_id = 1 };
-    {
-        var w = try segment.SegmentWriter.initWithEncryption(a, in, enc);
-        defer w.deinit();
-        try w.writeBlock(10, &.{ .{ .ts = 1000, .value = 1 }, .{ .ts = 2000, .value = 2 } });
+        try w.writeBlock(10, &.{ .{ .ts = 1, .value = 10 }, .{ .ts = 5, .value = 50 } });
+        try w.writeBlock(20, &.{.{ .ts = 2, .value = 20 }});
         try w.sync();
     }
-    {
-        // max_ts, which the tag does not cover.
-        const file = try std.Io.Dir.cwd().openFile(std.testing.io, in, .{ .mode = .read_write });
-        defer file.close(std.testing.io);
-        try file.writePositionalAll(std.testing.io, &std.mem.toBytes(std.mem.nativeToLittle(i64, 1 << 40)), 8 + 24);
-    }
-    var pool = try thread_pool.ThreadPool.init(a, .{ .max_threads = 1 });
+    const out_path = try segment.segmentPath(allocator, path, 3);
+    defer allocator.free(out_path);
+
+    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
     defer pool.deinit();
-    var compactor = Compactor.init(a, &pool);
-    try std.testing.expectError(error.BlockCorrupted, compactor.compactSegmentsWithEncryption(&.{in}, out, .{ .inputs = &.{enc}, .output = enc }));
+    const Case = struct {
+        fn run(failing: Allocator, p: *thread_pool.ThreadPool, in: []const []const u8, out: []const u8) !void {
+            var compactor = Compactor.init(failing, p);
+            try std.testing.expectEqual(@as(u64, 3), try compactor.compactSegments(in, out));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Case.run, .{ &pool, @as([]const []const u8, &paths), @as([]const u8, out_path) });
 }

@@ -7,6 +7,7 @@ const limits = @import("limits.zig");
 const gorilla = @import("encoding/gorilla.zig");
 const crypto_backend = @import("crypto_backend");
 const fs_perm = @import("fs_perm.zig");
+const fs_sync = @import("fs_sync.zig");
 
 const Allocator = std.mem.Allocator;
 const owner_only_file_mode = 0o600;
@@ -38,11 +39,44 @@ pub const ENCRYPTION_TAG_SIZE: usize = Aes256Gcm.tag_length; // 16
 /// block_index(u32 LE)`. The GCM authentication tag replaces the
 /// CRC32C field; integrity is enforced cryptographically.
 ///
+/// `TSSEG004` (plaintext) and `TSSEG005` (encrypted) are laid out like
+/// `TSSEG002` and `TSSEG003`; only the block payload differs
+/// (`gorilla.PayloadFormat.wide` instead of `.legacy`). All new segments
+/// use them. Segments are never appended to, so one file has one payload
+/// format, and versions that only know the legacy payload refuse the file
+/// instead of misreading it. `TSSEG005` replaces "seg" by "sg5" in the
+/// AAD, so an encrypted block cannot be relabelled to the other format.
+///
 /// `TSSEG001` (legacy) had no per-block checksum. `SegmentReader`
 /// rejects v1 files with `error.InvalidMagic`. See
 /// `migration.migrateSegment` for v1 -> v2 upgrade (GAP-0009).
 pub const SEGMENT_MAGIC: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '2' };
 pub const SEGMENT_MAGIC_V3: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '3' };
+pub const SEGMENT_MAGIC_V4: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '4' };
+pub const SEGMENT_MAGIC_V5: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '5' };
+
+/// What the magic of a readable segment file says about its blocks.
+pub const SegmentFormat = struct {
+    encrypted: bool,
+    payload: gorilla.PayloadFormat,
+};
+
+/// Returns null for a magic this version cannot read, TSSEG001 included.
+pub fn segmentFormat(magic: *const [8]u8) ?SegmentFormat {
+    if (std.mem.eql(u8, magic, &SEGMENT_MAGIC)) return .{ .encrypted = false, .payload = .legacy };
+    if (std.mem.eql(u8, magic, &SEGMENT_MAGIC_V3)) return .{ .encrypted = true, .payload = .legacy };
+    if (std.mem.eql(u8, magic, &SEGMENT_MAGIC_V4)) return .{ .encrypted = false, .payload = .wide };
+    if (std.mem.eql(u8, magic, &SEGMENT_MAGIC_V5)) return .{ .encrypted = true, .payload = .wide };
+    return null;
+}
+
+/// File-type part of the block AAD.
+fn aadTag(payload: gorilla.PayloadFormat) *const [3]u8 {
+    return switch (payload) {
+        .legacy => "seg",
+        .wide => "sg5",
+    };
+}
 
 /// Errors specific to segment file integrity. Functions that touch
 /// the segment files may ALSO return allocator or file-system errors
@@ -53,7 +87,7 @@ pub const SEGMENT_MAGIC_V3: [8]u8 = .{ 'T', 'S', 'S', 'E', 'G', '0', '0', '3' };
 pub const SegmentError = error{
     /// File is shorter than the magic header.
     InvalidFile,
-    /// First 8 bytes of the segment do not match `SEGMENT_MAGIC`.
+    /// First 8 bytes of the segment are not a magic `segmentFormat` knows.
     InvalidMagic,
     /// `Block.decodePoints` rejected `data_len` for exceeding
     /// `limits.MAX_BLOCK_DATA_LEN`.
@@ -67,6 +101,12 @@ pub const SegmentError = error{
     /// computed over header(excluding crc) + payload. Indicates
     /// on-disk corruption or out-of-band tampering. Closes SEC-004.
     BlockCorrupted,
+    /// The timestamps decoded from a TSSEG002/TSSEG003 block contradict
+    /// the min/max timestamp in its header: the version that wrote it
+    /// lost timestamp bits (see `gorilla.PayloadFormat.legacy`) and they
+    /// cannot be restored (see `gorilla.repairLegacyTimestamps`). The
+    /// file is as it was written; its values are intact.
+    LegacyTimestampMismatch,
     /// Encrypted segment opened without a key, or AES-GCM tag check
     /// failed (wrong key or tampering). Closes GAP-0001.
     DecryptionFailed,
@@ -156,8 +196,9 @@ pub const FooterEntry = struct {
     series_id: types.SeriesId,
     first_block_offset: u64,
     block_count: u32,
-    /// Index of the first block in the file. Not stored: `verify` finds it.
-    first_index: ?u32 = null,
+    /// Index within the segment of the block at `first_block_offset`.
+    /// Not stored: derived from the other entries when a footer is loaded.
+    first_block_index: u32 = 0,
 
     pub const encoded_size: usize = 16 + 8 + 4; // 28 bytes
 
@@ -189,8 +230,9 @@ pub const FooterLookup = struct {
     /// Number of consecutive blocks (starting at `offset`) that the
     /// writer recorded for this series.
     count: u32,
-    /// Index of the block at `offset`, once the reader has been verified.
-    index: ?u32 = null,
+    /// Index within the segment of the block at `offset`, which is part
+    /// of the AAD of an encrypted block.
+    block_index: u32,
 };
 
 /// In-memory representation of the parsed footer index.
@@ -205,6 +247,25 @@ pub const Footer = struct {
         self.entries = &[_]FooterEntry{};
     }
 
+    /// Set `first_block_index` of every entry. The blocks of a series are
+    /// consecutive and every block belongs to one entry, so the index is
+    /// the number of blocks in the entries with a lower offset.
+    fn indexBlocks(entries: []FooterEntry, allocator: Allocator) !void {
+        const order = try allocator.alloc(u32, entries.len);
+        defer allocator.free(order);
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        std.mem.sort(u32, order, @as([]const FooterEntry, entries), struct {
+            fn lessThan(all: []const FooterEntry, a: u32, b: u32) bool {
+                return all[a].first_block_offset < all[b].first_block_offset;
+            }
+        }.lessThan);
+        var index: u32 = 0;
+        for (order) |i| {
+            entries[i].first_block_index = index;
+            index +%= entries[i].block_count;
+        }
+    }
+
     /// O(log entries) binary search over the sorted entry slice.
     /// Returns `null` when the series is not indexed in this footer —
     /// the caller MUST treat that as "fall back to the full scan",
@@ -217,7 +278,11 @@ pub const Footer = struct {
             const mid = lo + (hi - lo) / 2;
             const entry = self.entries[mid];
             if (entry.series_id == series_id) {
-                return .{ .offset = entry.first_block_offset, .count = entry.block_count, .index = entry.first_index };
+                return .{
+                    .offset = entry.first_block_offset,
+                    .count = entry.block_count,
+                    .block_index = entry.first_block_index,
+                };
             } else if (entry.series_id < series_id) {
                 lo = mid + 1;
             } else {
@@ -227,6 +292,135 @@ pub const Footer = struct {
         return null;
     }
 };
+
+/// The blocks of a segment file as found by following their headers from
+/// the start, for a file whose footer is missing or cannot be used.
+pub const Layout = struct {
+    /// Sorted by `series_id`, as in a footer.
+    entries: []FooterEntry,
+    /// End of the last block. Whatever follows is no block.
+    data_end: u64,
+    /// The blocks of some series are not consecutive, so no footer can
+    /// describe them.
+    interleaved: bool,
+
+    /// Stops at the first header that cannot be one, and with `verify`,
+    /// which reads the payloads, at the first plaintext block whose CRC32C
+    /// is wrong. (An encrypted block can only be checked with its key.)
+    pub fn scan(allocator: Allocator, io: std.Io, file: std.Io.File, file_size: u64, format: SegmentFormat, verify: bool) !Layout {
+        var index: std.AutoHashMapUnmanaged(types.SeriesId, FooterEntry) = .empty;
+        defer index.deinit(allocator);
+        var payload: std.ArrayListUnmanaged(u8) = .empty;
+        defer payload.deinit(allocator);
+        var last_series: ?types.SeriesId = null;
+        var interleaved = false;
+        const prefix_size: u64 = BlockHeader.encoded_size +
+            @as(u64, if (format.encrypted) ENCRYPTION_NONCE_SIZE + ENCRYPTION_TAG_SIZE else 0);
+
+        var offset: u64 = SEGMENT_MAGIC.len;
+        while (file_size - offset >= prefix_size) {
+            var buf: [BlockHeader.encoded_size]u8 = undefined;
+            if (try file.readPositionalAll(io, &buf, offset) != buf.len) return error.UnexpectedEOF;
+            const header = BlockHeader.deserialize(&buf);
+            // A footer can look like a header.
+            const rest = file_size - offset;
+            const footer_size = footerSize(index.count());
+            const count = std.mem.readInt(u32, buf[0..4], .little);
+            if (rest == footer_size or (rest < footer_size and (count == index.count() or count == 0))) {
+                const entries = try sortedEntries(allocator, &index);
+                defer allocator.free(entries);
+                if (try isFooterPart(allocator, io, file, file_size, entries, offset)) break;
+            }
+            if (header.data_len > limits.MAX_BLOCK_DATA_LEN) break;
+            if (header.stats.count == 0 or header.stats.count > limits.MAX_POINTS_PER_BLOCK_ABSOLUTE) break;
+            if (header.stats.min_ts > header.stats.max_ts) break;
+            if (header.data_len > file_size - offset - prefix_size) break;
+            if (verify and !format.encrypted) {
+                try payload.resize(allocator, header.data_len);
+                if (try file.readPositionalAll(io, payload.items, offset + prefix_size) != header.data_len) return error.UnexpectedEOF;
+                var hasher = Crc32C.init();
+                hasher.update(buf[0..BlockHeader.body_size]);
+                hasher.update(payload.items);
+                if (hasher.final() != header.crc32c) break;
+            }
+            const gop = try index.getOrPut(allocator, header.series_id);
+            if (gop.found_existing) {
+                gop.value_ptr.block_count += 1;
+                if (last_series != header.series_id) interleaved = true;
+            } else {
+                gop.value_ptr.* = .{ .series_id = header.series_id, .first_block_offset = offset, .block_count = 1 };
+            }
+            last_series = header.series_id;
+            offset += prefix_size + header.data_len;
+        }
+        return .{ .entries = try sortedEntries(allocator, &index), .data_end = offset, .interleaved = interleaved };
+    }
+
+    pub fn deinit(self: *Layout, allocator: Allocator) void {
+        allocator.free(self.entries);
+    }
+
+    /// Whether everything after the blocks is a footer for exactly these
+    /// blocks, of which a part may be missing: cut off, or zero where a
+    /// page did not reach the disk. With an intact tail that points to the
+    /// end of the blocks, the rest may have any content.
+    pub fn endsInFooter(self: *const Layout, allocator: Allocator, io: std.Io, file: std.Io.File, file_size: u64) !bool {
+        return isFooterPart(allocator, io, file, file_size, self.entries, self.data_end);
+    }
+};
+
+fn isFooterPart(allocator: Allocator, io: std.Io, file: std.Io.File, file_size: u64, entries: []const FooterEntry, offset: u64) !bool {
+    const len = file_size - offset;
+    if (entries.len == 0 or len > footerSize(entries.len)) return len == 0;
+    const footer = try encodeFooter(allocator, entries, offset);
+    defer allocator.free(footer);
+    const found = try allocator.alloc(u8, @intCast(len));
+    defer allocator.free(found);
+    if (try file.readPositionalAll(io, found, offset) != found.len) return error.UnexpectedEOF;
+    const tail = footer.len - FOOTER_TAIL_SIZE;
+    if (found.len == footer.len and std.mem.eql(u8, found[tail..], footer[tail..])) return true;
+    for (found, footer[0..found.len]) |a, b| {
+        if (a != b and a != 0) return false;
+    }
+    return true;
+}
+
+fn footerSize(entry_count: usize) usize {
+    return 4 + entry_count * FooterEntry.encoded_size + 4 + FOOTER_TAIL_SIZE;
+}
+
+fn sortedEntries(allocator: Allocator, index: *const std.AutoHashMapUnmanaged(types.SeriesId, FooterEntry)) ![]FooterEntry {
+    const entries = try allocator.alloc(FooterEntry, index.count());
+    var it = index.valueIterator();
+    for (entries) |*e| e.* = it.next().?.*;
+    std.mem.sort(FooterEntry, entries, {}, struct {
+        fn lessThan(_: void, a: FooterEntry, b: FooterEntry) bool {
+            return a.series_id < b.series_id;
+        }
+    }.lessThan);
+    return entries;
+}
+
+/// The footer for `entries` (sorted by `series_id`), written at
+/// `footer_offset`:
+///   [entry_count u32 LE][entry_count × FooterEntry][crc32c u32 LE]
+///   [FOOTER_OFFSET u64 LE][FOOTER_MAGIC u64 LE]
+/// The CRC32C covers everything before it. Owned by the caller.
+pub fn encodeFooter(allocator: Allocator, entries: []const FooterEntry, footer_offset: u64) ![]u8 {
+    const buf = try allocator.alloc(u8, footerSize(entries.len));
+    std.mem.writeInt(u32, buf[0..4], @intCast(entries.len), .little);
+    var pos: usize = 4;
+    for (entries) |e| {
+        e.serialize(buf[pos..][0..FooterEntry.encoded_size]);
+        pos += FooterEntry.encoded_size;
+    }
+    var hasher = Crc32C.init();
+    hasher.update(buf[0..pos]);
+    std.mem.writeInt(u32, buf[pos..][0..4], hasher.final(), .little);
+    std.mem.writeInt(u64, buf[pos + 4 ..][0..8], footer_offset, .little);
+    std.mem.writeInt(u64, buf[pos + 12 ..][0..8], FOOTER_MAGIC, .little);
+    return buf;
+}
 
 /// Upper bound on the number of footer entries we are willing to
 /// allocate from a tampered footer. One entry per series; we cap at
@@ -371,6 +565,8 @@ pub const EncryptionContext = struct {
 
 pub const SegmentWriter = struct {
     file: std.Io.File,
+    /// The directory of `file`.
+    dir: std.Io.Dir,
     io_ctx: std.Io,
     allocator: Allocator,
     encryption: ?EncryptionContext = null,
@@ -406,6 +602,12 @@ pub const SegmentWriter = struct {
     /// writer, but the guard exists for paranoia.
     footer_written: bool = false,
 
+    /// Series of the last block. The footer describes a series as one run
+    /// of blocks, so a segment with interleaved series gets none and is
+    /// scanned in full.
+    last_series: ?types.SeriesId = null,
+    interleaved: bool = false,
+
     pub fn init(allocator: Allocator, path: []const u8) !SegmentWriter {
         return initWithEncryption(allocator, path, null);
     }
@@ -420,20 +622,24 @@ pub const SegmentWriter = struct {
             .read = false,
             .permissions = fs_perm.ownerOnlyMode(owner_only_file_mode),
         });
+        errdefer file.close(io);
+        const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+        errdefer dir.close(io);
 
         // Magic depends on whether the file is encrypted.
         if (encryption != null) {
-            try file.writeStreamingAll(io, &SEGMENT_MAGIC_V3);
+            try file.writeStreamingAll(io, &SEGMENT_MAGIC_V5);
         } else {
-            try file.writeStreamingAll(io, &SEGMENT_MAGIC);
+            try file.writeStreamingAll(io, &SEGMENT_MAGIC_V4);
         }
 
         return SegmentWriter{
             .file = file,
+            .dir = dir,
             .io_ctx = io,
             .allocator = allocator,
             .encryption = encryption,
-            // Magic length is 8 for both v2 and v3.
+            // Every magic is 8 bytes long.
             .current_offset = SEGMENT_MAGIC.len,
         };
     }
@@ -442,12 +648,13 @@ pub const SegmentWriter = struct {
         if (self.encoder) |*enc| enc.deinit();
         self.encoder = null;
         self.series_index.deinit(self.allocator);
+        self.dir.close(self.io_ctx);
         self.file.close(self.io_ctx);
     }
 
     /// Force every previously-written byte to durable storage by
     /// issuing fsync(2) (or the platform equivalent) against the
-    /// underlying file. Callers must invoke this BEFORE the segment
+    /// underlying file, and the file's name against its directory. Callers must invoke this BEFORE the segment
     /// is referenced from the manifest — without the fsync, a crash
     /// between manifest commit and the kernel's background flush
     /// would leave the manifest pointing at a segment whose blocks
@@ -461,6 +668,7 @@ pub const SegmentWriter = struct {
     pub fn sync(self: *SegmentWriter) !void {
         try self.writeFooterIfNeeded();
         try self.file.sync(self.io_ctx);
+        try fs_sync.syncDir(self.dir);
     }
 
     /// Serialise the accumulated `series_index` into the optional
@@ -475,66 +683,14 @@ pub const SegmentWriter = struct {
     /// fully readable via the existing block-iterator path.
     fn writeFooterIfNeeded(self: *SegmentWriter) !void {
         if (self.footer_written) return;
-        if (self.series_index.count() == 0) return;
+        if (self.series_index.count() == 0 or self.interleaved) return;
 
-        const entry_count = self.series_index.count();
-        // Sort the entries ascending by series_id so the reader can
-        // binary-search. The intermediate array is allocator-owned and
-        // freed before `sync` returns.
-        const entries = try self.allocator.alloc(FooterEntry, entry_count);
+        const entries = try sortedEntries(self.allocator, &self.series_index);
         defer self.allocator.free(entries);
-
-        var idx: usize = 0;
-        var map_it = self.series_index.iterator();
-        while (map_it.next()) |kv| {
-            entries[idx] = kv.value_ptr.*;
-            idx += 1;
-        }
-        std.debug.assert(idx == entry_count);
-
-        std.mem.sort(FooterEntry, entries, {}, struct {
-            fn lessThan(_: void, a: FooterEntry, b: FooterEntry) bool {
-                return a.series_id < b.series_id;
-            }
-        }.lessThan);
-
-        // The footer's starting offset on disk is our current write
-        // cursor — the very next byte we are about to emit becomes the
-        // first byte of the FOOTER_BODY.
-        const footer_offset: u64 = self.current_offset;
-
-        // Build the body in a single contiguous buffer so we can CRC
-        // it without a streaming hasher juggling chunks. Layout:
-        //   [entry_count u32 LE][entry_count × FooterEntry][crc32c u32 LE]
-        const body_bytes: usize = 4 + @as(usize, entry_count) * FooterEntry.encoded_size + 4;
-        const body = try self.allocator.alloc(u8, body_bytes);
-        defer self.allocator.free(body);
-
-        std.mem.writeInt(u32, body[0..4], @intCast(entry_count), .little);
-        var pos: usize = 4;
-        for (entries) |e| {
-            e.serialize(body[pos..][0..FooterEntry.encoded_size]);
-            pos += FooterEntry.encoded_size;
-        }
-        // CRC32C covers everything except the trailing CRC field
-        // itself — i.e. [entry_count .. last entry], matching the spec
-        // in the type-level doc on `Footer`.
-        var hasher = Crc32C.init();
-        hasher.update(body[0..pos]);
-        const crc = hasher.final();
-        std.mem.writeInt(u32, body[pos..][0..4], crc, .little);
-        pos += 4;
-        std.debug.assert(pos == body_bytes);
-
-        try self.file.writeStreamingAll(self.io_ctx, body);
-        self.current_offset += body_bytes;
-
-        // Trailing tail: [FOOTER_OFFSET u64 LE][FOOTER_MAGIC u64 LE].
-        var tail: [FOOTER_TAIL_SIZE]u8 = undefined;
-        std.mem.writeInt(u64, tail[0..8], footer_offset, .little);
-        std.mem.writeInt(u64, tail[8..16], FOOTER_MAGIC, .little);
-        try self.file.writeStreamingAll(self.io_ctx, &tail);
-        self.current_offset += FOOTER_TAIL_SIZE;
+        const footer = try encodeFooter(self.allocator, entries, self.current_offset);
+        defer self.allocator.free(footer);
+        try self.file.writeStreamingAll(self.io_ctx, footer);
+        self.current_offset += footer.len;
 
         self.footer_written = true;
     }
@@ -571,6 +727,7 @@ pub const SegmentWriter = struct {
         // because the optional unwrap can produce a value copy.
         const encoder: *gorilla.GorillaEncoder = blk: {
             if (self.encoder) |*existing| {
+                existing.reset();
                 break :blk existing;
             }
             self.encoder = try gorilla.GorillaEncoder.initForPoints(self.allocator, points.len);
@@ -584,21 +741,10 @@ pub const SegmentWriter = struct {
             unreachable;
         };
 
-        // A point too far from the one before, or one more than a block may
-        // hold, starts another block.
-        var rest = points;
-        while (rest.len > 0) {
-            var held: usize = 0;
-            encoder.reset();
-            while (held < @min(rest.len, limits.MAX_POINTS_PER_BLOCK_ABSOLUTE) and encoder.fits(rest[held].ts)) : (held += 1) {
-                try encoder.encodePoint(rest[held]);
-            }
-            try self.writeEncoded(series_id, encoder);
-            rest = rest[held..];
+        for (points) |p| {
+            try encoder.encodePoint(p);
         }
-    }
 
-    fn writeEncoded(self: *SegmentWriter, series_id: types.SeriesId, encoder: *gorilla.GorillaEncoder) !void {
         const plaintext = try encoder.getCompressedData(self.allocator);
         defer self.allocator.free(plaintext);
 
@@ -614,6 +760,7 @@ pub const SegmentWriter = struct {
             // count. The `first_block_offset` stays at the offset of
             // the very first block for this series.
             gop.value_ptr.block_count += 1;
+            if (self.last_series != series_id) self.interleaved = true;
         } else {
             gop.value_ptr.* = .{
                 .series_id = series_id,
@@ -621,6 +768,8 @@ pub const SegmentWriter = struct {
                 .block_count = 1,
             };
         }
+
+        self.last_series = series_id;
 
         if (self.encryption) |enc| {
             try self.writeEncryptedBlock(series_id, encoder.stats, plaintext, enc);
@@ -668,10 +817,10 @@ pub const SegmentWriter = struct {
         var nonce: [ENCRYPTION_NONCE_SIZE]u8 = undefined;
         crypto_backend.Csprng.bytes(&nonce) catch return error.EncryptionFailed;
 
-        // Build the AAD: graph_uuid(16) || "seg"(3) || segment_id(u64 LE) || block_index(u32 LE)
+        // Build the AAD: graph_uuid(16) || "sg5"(3) || segment_id(u64 LE) || block_index(u32 LE)
         var aad: [16 + 3 + 8 + 4]u8 = undefined;
         @memcpy(aad[0..16], &enc.graph_uuid);
-        @memcpy(aad[16..19], "seg");
+        @memcpy(aad[16..19], aadTag(.wide));
         std.mem.writeInt(u64, aad[19..27], enc.segment_id, .little);
         std.mem.writeInt(u32, aad[27..31], self.block_index, .little);
 
@@ -728,6 +877,7 @@ pub const SegmentReader = struct {
     /// rather than parsing the footer body as a `BlockHeader`.
     data_end_offset: u64,
     encrypted: bool = false,
+    payload_format: gorilla.PayloadFormat,
     encryption: ?EncryptionContext = null,
     /// Optional per-segment footer index (P-ALGO-001 partial). `null`
     /// when the segment was written without one OR when the footer
@@ -742,10 +892,10 @@ pub const SegmentReader = struct {
     /// Open a segment with optional encryption context.
     ///
     /// Behaviour matrix:
-    ///   * v2 file + no key  → plaintext open, success.
-    ///   * v3 file + correct key → encrypted open, success.
-    ///   * v2 file + key → error.UnexpectedPlaintextSegment.
-    ///   * v3 file + no key → error.DecryptionFailed (the decode
+    ///   * v2/v4 file + no key  → plaintext open, success.
+    ///   * v3/v5 file + correct key → encrypted open, success.
+    ///   * v2/v4 file + key → error.UnexpectedPlaintextSegment.
+    ///   * v3/v5 file + no key → error.DecryptionFailed (the decode
     ///     path also returns this when the tag check fails).
     ///   * any other magic → error.InvalidMagic.
     pub fn initWithEncryption(
@@ -755,36 +905,23 @@ pub const SegmentReader = struct {
     ) !SegmentReader {
         const io = std.Io.Threaded.global_single_threaded.io();
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
 
         const file_size = try file.length(io);
-        if (file_size < SEGMENT_MAGIC.len) {
-            file.close(io);
-            return error.InvalidFile;
-        }
+        if (file_size < SEGMENT_MAGIC.len) return error.InvalidFile;
 
         var magic_buf: [8]u8 = undefined;
         const read_len = try file.readPositionalAll(io, &magic_buf, 0);
-        if (read_len != 8) {
-            file.close(io);
-            return error.InvalidMagic;
-        }
+        if (read_len != 8) return error.InvalidMagic;
 
-        const is_v2 = std.mem.eql(u8, &magic_buf, &SEGMENT_MAGIC);
-        const is_v3 = std.mem.eql(u8, &magic_buf, &SEGMENT_MAGIC_V3);
-
-        if (!is_v2 and !is_v3) {
-            file.close(io);
-            return error.InvalidMagic;
-        }
-        if (is_v2 and encryption != null) {
+        const format = segmentFormat(&magic_buf) orelse return error.InvalidMagic;
+        if (!format.encrypted and encryption != null) {
             // The operator expects encryption; refuse a plaintext
             // segment to fail closed on the durability promise.
-            file.close(io);
             return error.UnexpectedPlaintextSegment;
         }
-        if (is_v3 and encryption == null) {
+        if (format.encrypted and encryption == null) {
             // Can't decrypt without a key.
-            file.close(io);
             return error.DecryptionFailed;
         }
 
@@ -793,16 +930,25 @@ pub const SegmentReader = struct {
         // `FOOTER_MAGIC`. We do this BEFORE returning so the iterator
         // can rely on `data_end_offset` from the very first call. On
         // any parse failure (corrupt CRC, truncated body, etc.) we
-        // treat the segment as un-indexed — the file remains fully
-        // readable via the existing block-iterator path.
+        // treat the segment as un-indexed. Where the blocks end is then
+        // found by following them; if what is left there is no footer,
+        // the iterator reaches it and reports the damage.
         var footer_opt: ?Footer = null;
         var data_end_offset: u64 = file_size;
         if (file_size >= SEGMENT_MAGIC.len + FOOTER_TAIL_SIZE) {
-            const probe = loadFooter(allocator, io, file, file_size) catch null;
+            const probe = loadFooter(allocator, io, file, file_size) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            };
             if (probe) |loaded| {
                 footer_opt = loaded.footer;
                 data_end_offset = loaded.footer_offset;
             }
+        }
+        if (footer_opt == null) {
+            var layout = try Layout.scan(allocator, io, file, file_size, format, false);
+            defer layout.deinit(allocator);
+            if (try layout.endsInFooter(allocator, io, file, file_size)) data_end_offset = layout.data_end;
         }
 
         return SegmentReader{
@@ -811,7 +957,8 @@ pub const SegmentReader = struct {
             .allocator = allocator,
             .file_size = file_size,
             .data_end_offset = data_end_offset,
-            .encrypted = is_v3,
+            .encrypted = format.encrypted,
+            .payload_format = format.payload,
             .encryption = encryption,
             .footer = footer_opt,
         };
@@ -824,7 +971,7 @@ pub const SegmentReader = struct {
     }
 
     /// Result of a successful footer parse — used internally by `init`.
-    const LoadedFooter = struct {
+    pub const LoadedFooter = struct {
         footer: Footer,
         footer_offset: u64,
     };
@@ -838,7 +985,7 @@ pub const SegmentReader = struct {
     ///   * `entry_count` exceeds `FOOTER_MAX_ENTRIES`.
     /// In every failure mode the segment is treated as un-indexed and
     /// the reader falls back to the existing block-iterator path.
-    fn loadFooter(
+    pub fn loadFooter(
         allocator: Allocator,
         io: std.Io,
         file: std.Io.File,
@@ -896,6 +1043,7 @@ pub const SegmentReader = struct {
             e.* = FooterEntry.deserialize(body_buf[pos..][0..FooterEntry.encoded_size]);
             pos += FooterEntry.encoded_size;
         }
+        try Footer.indexBlocks(entries, allocator);
 
         return .{
             .footer = .{ .entries = entries, .crc32c = stored },
@@ -915,37 +1063,29 @@ pub const SegmentReader = struct {
         return f.lookup(series_id);
     }
 
-    /// Check the block headers against the footer and against
-    /// `expected_points`, the manifest's count (0 when unknown). A file cut
-    /// between two blocks, and a header of an encrypted block, which no tag
-    /// covers, pass every other check.
-    pub fn verify(self: *SegmentReader, allocator: Allocator, expected_points: u64) !void {
-        const entries: []FooterEntry = if (self.footer) |f| f.entries else &.{};
-        const seen = try allocator.alloc(u32, entries.len);
-        defer allocator.free(seen);
-        @memset(seen, 0);
+    /// Whether the footer, if there is one, has the block under the series
+    /// that its header names. (In an encrypted segment nothing else checks
+    /// that id.)
+    pub fn indexAgrees(self: *const SegmentReader, block: Block) bool {
+        const f = self.footer orelse return true;
+        const hit = f.lookup(block.header.series_id) orelse return false;
+        return block.block_index -% hit.block_index < hit.count;
+    }
 
+    /// Check every block header against the footer and against
+    /// `expected_points`, the manifest's count for this segment (0 when
+    /// unknown). A file cut between two blocks, and the header of an encrypted
+    /// block, which no tag covers, pass every other check.
+    pub fn verify(self: *SegmentReader, expected_points: u64) !void {
         var points: u64 = 0;
         var blocks = self.iterator();
         while (try blocks.next()) |block| {
-            if (blocks.offset > self.data_end_offset) return error.UnexpectedEOF;
+            if (!self.indexAgrees(block)) return error.BlockCorrupted;
             points +|= block.header.stats.count;
-            if (self.footer == null) continue;
-            const i = std.sort.binarySearch(FooterEntry, entries, block.header.series_id, struct {
-                fn order(id: types.SeriesId, entry: FooterEntry) std.math.Order {
-                    return std.math.order(id, entry.series_id);
-                }
-            }.order) orelse return error.CorruptData;
-            if (seen[i] == 0) {
-                if (block.header_offset != entries[i].first_block_offset) return error.CorruptData;
-                entries[i].first_index = block.block_index;
-            }
-            seen[i] += 1;
         }
-        for (entries, seen) |entry, count| {
-            if (entry.block_count != count) return error.CorruptData;
-        }
-        if (expected_points != 0 and points != expected_points) return error.CorruptData;
+        // The last header named more payload than the file holds.
+        if (blocks.offset != self.data_end_offset) return error.UnexpectedEOF;
+        if (expected_points != 0 and points != expected_points) return error.BlockCorrupted;
     }
 
     /// Block iterator for reading through a segment.
@@ -953,23 +1093,6 @@ pub const SegmentReader = struct {
         reader: *SegmentReader,
         offset: u64,
         block_index: u32 = 0,
-        /// Where `next` left off. A caller may move `offset` (to a footer
-        /// hit); the index a block was sealed under is then counted again.
-        end: u64 = SEGMENT_MAGIC.len,
-
-        /// How many blocks of an encrypted segment come before `target`.
-        fn indexAt(self: *const BlockIterator, target: u64) !u32 {
-            var at: u64 = SEGMENT_MAGIC.len;
-            var index: u32 = 0;
-            while (at < target) : (index += 1) {
-                var buf: [BlockHeader.encoded_size]u8 = undefined;
-                const read_len = try self.reader.file.readPositionalAll(self.reader.io_ctx, &buf, at);
-                if (read_len != BlockHeader.encoded_size) return error.UnexpectedEOF;
-                at += BlockHeader.encoded_size + ENCRYPTION_NONCE_SIZE + ENCRYPTION_TAG_SIZE + BlockHeader.deserialize(&buf).data_len;
-            }
-            if (at != target) return error.BlockCorrupted;
-            return index;
-        }
 
         pub fn next(self: *BlockIterator) !?Block {
             // P-ALGO-001 (partial): stop at `data_end_offset`, which
@@ -977,9 +1100,9 @@ pub const SegmentReader = struct {
             // footer's starting offset for indexed segments. This is
             // what prevents the iterator from trying to parse the
             // FOOTER_BODY bytes as a `BlockHeader`.
-            if (self.offset >= self.reader.data_end_offset) return null;
-
-            if (self.reader.encrypted and self.offset != self.end) self.block_index = try self.indexAt(self.offset);
+            if (self.offset == self.reader.data_end_offset) return null;
+            // The header of the previous block named a wrong length.
+            if (self.offset > self.reader.data_end_offset) return error.BlockCorrupted;
 
             var hdr_buf: [BlockHeader.encoded_size]u8 = undefined;
             const read_len = try self.reader.file.readPositionalAll(self.reader.io_ctx, &hdr_buf, self.offset);
@@ -994,7 +1117,6 @@ pub const SegmentReader = struct {
             else
                 self.offset + BlockHeader.encoded_size;
             self.offset = data_offset + header.data_len;
-            self.end = self.offset;
             self.block_index += 1;
 
             return Block{
@@ -1010,8 +1132,13 @@ pub const SegmentReader = struct {
     pub fn iterator(self: *SegmentReader) BlockIterator {
         return .{
             .reader = self,
-            .offset = SEGMENT_MAGIC.len, // both v2 and v3 magics are the same length
+            .offset = SEGMENT_MAGIC.len, // every magic is the same length
         };
+    }
+
+    /// Block iterator starting at the first block of an indexed series.
+    pub fn seek(self: *SegmentReader, hit: FooterLookup) BlockIterator {
+        return .{ .reader = self, .offset = hit.offset, .block_index = hit.block_index };
     }
 };
 
@@ -1045,8 +1172,37 @@ pub const Block = struct {
     ///   * `error.UnexpectedEOF` — truncated read.
     ///   * `error.BlockCorrupted` — v2 CRC mismatch or stats.count exceeds MAX_POINTS_PER_BLOCK_ABSOLUTE.
     ///   * `error.DecryptionFailed` — v3 tag check failed.
+    ///   * `error.LegacyTimestampMismatch` — see `decodePayload`.
     ///   * Gorilla decode errors propagate unchanged.
     pub fn decodePoints(self: Block, allocator: Allocator) ![]types.Point {
+        return self.decode(allocator, false);
+    }
+
+    /// Check a block that a caller is about to skip because of its header.
+    /// The checks are those of `decodePoints`; only the CRC32C of a
+    /// plaintext block covers all of the header, `series_id` included.
+    pub fn verify(self: Block, allocator: Allocator) !void {
+        if (self.reader.encrypted) {
+            const points = self.decode(allocator, false) catch |err| switch (err) {
+                // The header is right, see `decodePayload`.
+                error.LegacyTimestampMismatch => return,
+                else => return err,
+            };
+            allocator.free(points);
+        } else {
+            if (self.header.data_len > limits.MAX_BLOCK_DATA_LEN) return error.BlockTooLarge;
+            allocator.free(try self.readVerified(allocator));
+        }
+    }
+
+    /// Like `decodePoints`, but return the points as decoded where that
+    /// fails with `error.LegacyTimestampMismatch`: the values are right,
+    /// timestamps can be wrong and out of order.
+    pub fn decodePointsAsWritten(self: Block, allocator: Allocator) ![]types.Point {
+        return self.decode(allocator, true);
+    }
+
+    fn decode(self: Block, allocator: Allocator, as_written: bool) ![]types.Point {
         // CWE-770 cap.
         if (self.header.data_len > limits.MAX_BLOCK_DATA_LEN) return error.BlockTooLarge;
 
@@ -1057,55 +1213,26 @@ pub const Block = struct {
         // MAX_POINTS_PER_BLOCK_ABSOLUTE points per block, so a
         // larger count is corruption by definition. Reject it before
         // any payload read or decoder allocation.
+        // A block without points is never written either.
         if (self.header.stats.count > limits.MAX_POINTS_PER_BLOCK_ABSOLUTE) return error.BlockCorrupted;
+        if (self.header.stats.count == 0) return error.BlockCorrupted;
 
-        const points = if (self.reader.encrypted)
-            try self.decodeEncryptedPoints(allocator)
-        else
-            try self.decodePlaintextPoints(allocator);
-        repairLongGap(points, self.header.stats);
-        return points;
-    }
-
-    /// 0.2.27 kept 32 bits of a delta-of-delta, so a gap of 2^31 to 2^32 - 1
-    /// read as a step backwards with every later timestamp 2^32 short. Undone
-    /// only where that is the one reading: a single backward step, no forward
-    /// step of 2^32 or more, and the header's maximum 2^32 past the last
-    /// timestamp. A block of this version
-    /// decodes to its header and never matches.
-    fn repairLongGap(points: []types.Point, stats: gorilla.BlockStats) void {
-        const wrap = 1 << 32;
-        if (points.len < 2 or stats.max_ts -| points[points.len - 1].ts != wrap) return;
-        var gap: ?usize = null;
-        for (1..points.len) |i| {
-            if (points[i].ts >= points[i - 1].ts) {
-                // A forward step this large is another long gap: the header
-                // no longer tells which steps wrapped.
-                if (points[i].ts -| points[i - 1].ts >= wrap) return;
-                continue;
-            }
-            if (gap != null) return;
-            gap = i;
+        if (self.reader.encrypted) {
+            return self.decodeEncryptedPoints(allocator, as_written);
         }
-        const from = gap orelse return;
-        if (points[0].ts != stats.min_ts or points[from].ts +| wrap < points[from - 1].ts) return;
-        for (points[from..]) |*p| p.ts += wrap;
+        return self.decodePlaintextPoints(allocator, as_written);
     }
 
-    /// Whether decoded timestamps are in order and span what the header
-    /// records. If not, and `repairLongGap` could not tell why, they are not
-    /// to be trusted.
-    pub fn timesAgree(points: []const types.Point, stats: gorilla.BlockStats) bool {
-        if (points.len == 0) return true;
-        for (1..points.len) |i| {
-            if (points[i].ts < points[i - 1].ts) return false;
-        }
-        return points[0].ts == stats.min_ts and points[points.len - 1].ts == stats.max_ts;
-    }
-
-    fn decodePlaintextPoints(self: Block, allocator: Allocator) ![]types.Point {
-        const data = try allocator.alloc(u8, self.header.data_len);
+    fn decodePlaintextPoints(self: Block, allocator: Allocator, as_written: bool) ![]types.Point {
+        const data = try self.readVerified(allocator);
         defer allocator.free(data);
+        return self.decodePayload(data, allocator, as_written);
+    }
+
+    /// The payload of a plaintext block, after its CRC32C check.
+    fn readVerified(self: Block, allocator: Allocator) ![]u8 {
+        const data = try allocator.alloc(u8, self.header.data_len);
+        errdefer allocator.free(data);
 
         const read_len = try self.reader.file.readPositionalAll(self.reader.io_ctx, data, self.data_offset);
         if (read_len != self.header.data_len) return error.UnexpectedEOF;
@@ -1120,12 +1247,41 @@ pub const Block = struct {
         hasher.update(data);
         const computed = hasher.final();
         if (computed != self.header.crc32c) return error.BlockCorrupted;
-
-        var decoder = gorilla.GorillaDecoder.init(data, self.header.stats.count);
-        return decoder.decodeAll(allocator);
+        return data;
     }
 
-    fn decodeEncryptedPoints(self: Block, allocator: Allocator) ![]types.Point {
+    /// Decode a payload whose integrity check has passed, and compare
+    /// the timestamps with the header, which always held the true
+    /// min/max. A mismatch is `error.BlockCorrupted`, or in the legacy
+    /// payload format, where no unique repair exists,
+    /// `error.LegacyTimestampMismatch`.
+    ///
+    /// The check cannot see losses that leave both extremes right (two
+    /// lost carries that cancel out before the last point), nor a block
+    /// that an earlier version already rewrote during compaction: that
+    /// one has a header computed from the wrong timestamps.
+    fn decodePayload(self: Block, payload: []const u8, allocator: Allocator, as_written: bool) ![]types.Point {
+        const stats = self.header.stats;
+        const format = self.reader.payload_format;
+        var decoder = gorilla.GorillaDecoder.initFormat(payload, stats.count, format);
+        const points = try decoder.decodeAll(allocator);
+        errdefer allocator.free(points);
+
+        var min_ts = points[0].ts;
+        var max_ts = points[0].ts;
+        for (points) |p| {
+            min_ts = @min(min_ts, p.ts);
+            max_ts = @max(max_ts, p.ts);
+        }
+        if (min_ts != stats.min_ts or max_ts != stats.max_ts) {
+            if (format == .wide) return error.BlockCorrupted;
+            const repaired = try gorilla.repairLegacyTimestamps(allocator, payload, points, stats.min_ts, stats.max_ts);
+            if (!repaired and !as_written) return error.LegacyTimestampMismatch;
+        }
+        return points;
+    }
+
+    fn decodeEncryptedPoints(self: Block, allocator: Allocator, as_written: bool) ![]types.Point {
         const enc = self.reader.encryption.?;
 
         // v3 on-disk layout for this block (relative to header_offset):
@@ -1150,10 +1306,10 @@ pub const Block = struct {
         const ct_read = try self.reader.file.readPositionalAll(self.reader.io_ctx, ciphertext, self.data_offset);
         if (ct_read != self.header.data_len) return error.UnexpectedEOF;
 
-        // Reconstruct AAD: graph_uuid || "seg" || segment_id || block_index.
+        // Reconstruct AAD: graph_uuid || aadTag || segment_id || block_index.
         var aad: [16 + 3 + 8 + 4]u8 = undefined;
         @memcpy(aad[0..16], &enc.graph_uuid);
-        @memcpy(aad[16..19], "seg");
+        @memcpy(aad[16..19], aadTag(self.reader.payload_format));
         std.mem.writeInt(u64, aad[19..27], enc.segment_id, .little);
         std.mem.writeInt(u32, aad[27..31], self.block_index, .little);
 
@@ -1164,8 +1320,7 @@ pub const Block = struct {
             return error.DecryptionFailed;
         };
 
-        var decoder = gorilla.GorillaDecoder.init(plaintext, self.header.stats.count);
-        return decoder.decodeAll(allocator);
+        return self.decodePayload(plaintext, allocator, as_written);
     }
 };
 
@@ -1922,8 +2077,7 @@ test "Segment: every series of an encrypted segment written by 0.2.27 is read by
     var reader = try SegmentReader.initWithEncryption(a, path, .{ .key = [_]u8{7} ** 32, .graph_uuid = [_]u8{5} ** 16, .segment_id = 11 });
     defer reader.deinit();
     for (1..4) |id| {
-        var it = reader.iterator();
-        it.offset = reader.findSeries(id).?.offset;
+        var it = reader.seek(reader.findSeries(id).?);
         const blk = (try it.next()).?;
         const points = try blk.decodePoints(a);
         defer a.free(points);
@@ -2005,8 +2159,7 @@ test "Segment: random and extreme series read back exactly, by scan and by foote
         defer reader.deinit();
         for (series, 1..) |want, id| {
             const hit = reader.findSeries(id).?;
-            var blocks = reader.iterator();
-            blocks.offset = hit.offset;
+            var blocks = reader.seek(hit);
             var got: std.ArrayList(types.Point) = .empty;
             defer got.deinit(a);
             for (0..hit.count) |_| {
@@ -2045,56 +2198,4 @@ test "Segment: blocks written by 0.2.27 read back as written" {
     const second = try (try blocks.next()).?.decodePoints(a);
     defer a.free(second);
     try std.testing.expectEqualSlices(types.Point, &.{ .{ .ts = -5000, .value = std.math.maxInt(i64) }, .{ .ts = -4936, .value = std.math.minInt(i64) }, .{ .ts = -4872, .value = 0 } }, second);
-}
-
-test "Segment: a series longer than a block can hold is written in several" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [128]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/big.tsseg", .{&tmp.sub_path});
-    const points = try a.alloc(types.Point, limits.MAX_POINTS_PER_BLOCK_ABSOLUTE + 1);
-    defer a.free(points);
-    for (points, 0..) |*p, i| p.* = .{ .ts = @intCast(i), .value = 1 };
-    {
-        var w = try SegmentWriter.init(a, path);
-        defer w.deinit();
-        try w.writeBlock(1, points);
-        try w.sync();
-    }
-    var reader = try SegmentReader.init(a, path);
-    defer reader.deinit();
-    try std.testing.expectEqual(@as(u32, 2), reader.findSeries(1).?.count);
-    var blocks = reader.iterator();
-    var seen: usize = 0;
-    while (try blocks.next()) |block| {
-        const got = try block.decodePoints(a);
-        defer a.free(got);
-        try std.testing.expectEqualSlices(types.Point, points[seen..][0..got.len], got);
-        seen += got.len;
-    }
-    try std.testing.expectEqual(points.len, seen);
-}
-
-test "Block: each condition of the long-gap repair is needed" {
-    const wrap: i64 = 1 << 32;
-    const cases = [_]struct { ts: []const i64, min: i64, max: i64 }{
-        // Two backward steps.
-        .{ .ts = &.{ 10, 5, 100, 50 }, .min = 10, .max = 50 + wrap },
-        // The header maximum is not 2^32 past the last timestamp.
-        .{ .ts = &.{ 0, 10, 5 }, .min = 0, .max = 10 },
-        // The header minimum is not the first timestamp.
-        .{ .ts = &.{ 10, 20, 15 }, .min = 0, .max = 15 + wrap },
-        // A forward step of 2^32 or more.
-        .{ .ts = &.{ 0, 5_000_000_000, 4_999_999_000 }, .min = 0, .max = 4_999_999_000 + wrap },
-    };
-    for (cases) |case| {
-        var points: [4]types.Point = undefined;
-        for (case.ts, 0..) |ts, i| points[i] = .{ .ts = ts, .value = 0 };
-        var stats: gorilla.BlockStats = undefined;
-        stats.min_ts = case.min;
-        stats.max_ts = case.max;
-        Block.repairLongGap(points[0..case.ts.len], stats);
-        for (case.ts, 0..) |ts, i| try std.testing.expectEqual(ts, points[i].ts);
-    }
 }

@@ -18,7 +18,8 @@
 //! The block body bytes are byte-identical between v1 and v2 — the
 //! only change is the addition of the trailing 4-byte CRC32C between
 //! the body and the data payload. This lets us copy each body
-//! verbatim, recompute the CRC32C, and stamp it before the data.
+//! verbatim, recompute the CRC32C, and stamp it before the data. The
+//! payload is not re-encoded, so the output keeps the TSSEG002 magic.
 //!
 //! ## Behaviour
 //!
@@ -42,6 +43,7 @@ const segment = @import("segment.zig");
 const limits = @import("limits.zig");
 const types = @import("types.zig");
 const fs_perm = @import("fs_perm.zig");
+const fs_sync = @import("fs_sync.zig");
 
 // fips-exempt: non-security — CRC32C per-block framing checksum recomputed
 // during the TSSEG001 -> TSSEG002 migration; data-integrity only, not a
@@ -89,11 +91,14 @@ pub fn migrateSegment(allocator: Allocator, src_path: []const u8, dst_path: []co
     if (magic_read != SEGMENT_MAGIC_V1.len) return error.NotV1Segment;
     if (!std.mem.eql(u8, &magic_buf, &SEGMENT_MAGIC_V1)) return error.NotV1Segment;
 
-    const dst = try std.Io.Dir.cwd().createFile(io, dst_path, .{
-        .read = false,
+    // A temporary file that replaces `dst_path` at the end, so that the
+    // source survives an error, also when both are the same file.
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, dst_path, .{
         .permissions = fs_perm.ownerOnlyMode(owner_only_file_mode),
+        .replace = true,
     });
-    defer dst.close(io);
+    defer atomic.deinit(io);
+    const dst = atomic.file;
 
     // Stamp the v2 magic up front.
     try dst.writeStreamingAll(io, &segment.SEGMENT_MAGIC);
@@ -150,6 +155,8 @@ pub fn migrateSegment(allocator: Allocator, src_path: []const u8, dst_path: []co
     // Durability: fsync before returning so callers who observe a
     // successful return get an on-disk artefact, not a page-cached one.
     try dst.sync(io);
+    try atomic.replace(io);
+    try fs_sync.syncDirPath(std.fs.path.dirname(dst_path) orelse "");
     return blocks;
 }
 
@@ -177,26 +184,18 @@ pub fn migrateSegment(allocator: Allocator, src_path: []const u8, dst_path: []co
 //
 //   1. We open the file read+write and append the FOOTER_BODY, then the
 //      FOOTER_OFFSET, then the FOOTER_MAGIC, then fsync.
-//   2. If the process crashes mid-append, the file ends with some
-//      partial suffix that is NOT FOOTER_MAGIC. `SegmentReader.init`
-//      probes the last 8 bytes; a non-magic suffix is treated as "no
-//      footer" and the reader degrades to the full-scan path — the
-//      legacy behaviour we are trying to upgrade away from.
-//   3. A subsequent migration run sees the same non-magic suffix, takes
-//      the "needs upgrade" branch, and re-appends the footer. Re-running
-//      the migration after a crash is therefore safe and correct, BUT
-//      the partial footer suffix is left in the file. To keep the file
-//      compact across retries we first truncate back to the data-block
-//      end before appending — see `findDataEndOffset` below.
+//   2. If the process crashes mid-append, the file ends in a part of the
+//      footer. `SegmentReader.init` recognises it as such
+//      (`segment.Layout.endsInFooter`) and reads the blocks without an
+//      index.
+//   3. A subsequent migration run recognises it in the same way and
+//      writes the footer over it. Bytes after the blocks that are not
+//      part of their footer are never touched.
 //
 // ## Idempotency
 //
 // A segment that already has a verified footer is detected by reading
-// the trailing 8 bytes and matching FOOTER_MAGIC. We DO NOT re-verify
-// the CRC32C on detection — that would force callers to pay for a full
-// footer parse just to skip the file. Operators worried about a
-// CRC-corrupt footer should run `tsdb verify` first; the reader's
-// downgrade path already preserves correctness.
+// it as the reader does, CRC32C included. A damaged one is replaced.
 
 /// Result of retrofitting a single segment's footer. One element per
 /// `*.tsseg` file in the data_dir.
@@ -302,7 +301,9 @@ const SingleResult = struct {
 };
 
 /// Retrofit the footer onto a single segment file. Public for tests and
-/// for callers that already have the path in hand.
+/// for callers that already have the path in hand. No byte of a block
+/// changes; `error.SegmentCorrupted` means that the file has a damaged
+/// block or unknown content, and it stays as it is.
 pub fn migrateSegmentFooter(
     allocator: Allocator,
     io: std.Io,
@@ -323,164 +324,56 @@ pub fn migrateSegmentFooter(
         return .{ .already_indexed = false, .upgraded = false, .bytes_appended = 0, .series_count = 0 };
     }
 
-    // Magic check: accept both v2 (plaintext) and v3 (encrypted)
-    // segments. The footer is plaintext for both; we only need to
-    // know which block size to step by while iterating headers.
+    // Magic check: accept every readable segment. The footer is
+    // plaintext in all of them; we only need to know which block size
+    // to step by while iterating headers.
     var magic_buf: [8]u8 = undefined;
     const magic_read = try file.readPositionalAll(io, &magic_buf, 0);
     if (magic_read != 8) return error.UnexpectedEOF;
-    const is_v2 = std.mem.eql(u8, &magic_buf, &segment.SEGMENT_MAGIC);
-    const is_v3 = std.mem.eql(u8, &magic_buf, &segment.SEGMENT_MAGIC_V3);
-    if (!is_v2 and !is_v3) {
+    const format = segment.segmentFormat(&magic_buf) orelse {
         // Not a segment we know how to migrate. (v1 segments must be
         // upgraded first via `migrateSegment`; non-segment files are
         // already filtered by the `.tsseg` extension check.)
         return .{ .already_indexed = false, .upgraded = false, .bytes_appended = 0, .series_count = 0 };
+    };
+
+    // 1) Already-indexed probe.
+    const loaded: ?segment.SegmentReader.LoadedFooter = if (file_size < segment.SEGMENT_MAGIC.len + segment.FOOTER_TAIL_SIZE)
+        null
+    else
+        segment.SegmentReader.loadFooter(allocator, io, file, file_size) catch |err| switch (err) {
+            error.FooterOffsetOutOfRange, error.FooterChecksumMismatch, error.FooterTruncated, error.FooterEntryCountTooLarge => null,
+            else => return err,
+        };
+    if (loaded) |found| {
+        var footer = found.footer;
+        footer.deinit(allocator);
+        return .{ .already_indexed = true, .upgraded = false, .bytes_appended = 0, .series_count = 0 };
     }
 
-    // 1) Already-indexed probe. Only meaningful if the file is long
-    // enough to carry the 16-byte tail.
-    if (file_size >= segment.SEGMENT_MAGIC.len + segment.FOOTER_TAIL_SIZE) {
-        var tail: [segment.FOOTER_TAIL_SIZE]u8 = undefined;
-        const tail_read = try file.readPositionalAll(io, &tail, file_size - segment.FOOTER_TAIL_SIZE);
-        if (tail_read == segment.FOOTER_TAIL_SIZE) {
-            const trailing_magic = std.mem.readInt(u64, tail[8..16], .little);
-            if (trailing_magic == segment.FOOTER_MAGIC) {
-                return .{
-                    .already_indexed = true,
-                    .upgraded = false,
-                    .bytes_appended = 0,
-                    .series_count = 0,
-                };
-            }
-        }
+    // 2) Follow the blocks, verified as far as possible without a key.
+    // Only (a part of) their own footer may come after them. Anything
+    // else can be blocks behind a damaged one, and stays.
+    var layout = try segment.Layout.scan(allocator, io, file, file_size, format, true);
+    defer layout.deinit(allocator);
+    if (!try layout.endsInFooter(allocator, io, file, file_size)) {
+        std.log.scoped(.timeseries_storage).warn("{s}: damaged at offset {d}; left as it is", .{ path, layout.data_end });
+        return error.SegmentCorrupted;
     }
 
-    // 2) Scan block headers to build the sorted entry map. Same logic
-    // the writer uses, except we have to compute `first_block_offset`
-    // and `block_count` from the existing file rather than from a
-    // growing `current_offset`.
-    var series_index: std.AutoHashMapUnmanaged(types.SeriesId, segment.FooterEntry) = .empty;
-    defer series_index.deinit(allocator);
-
-    const post_magic: u64 = segment.SEGMENT_MAGIC.len;
-    var offset: u64 = post_magic;
-    var data_end: u64 = post_magic;
-    var body_buf: [segment.BlockHeader.encoded_size]u8 = undefined;
-
-    while (offset < file_size) {
-        // Stop when we cannot read a full header — the remaining bytes
-        // are either a partial footer suffix (from a prior crash) or
-        // garbage that the reader would also stop at. We treat the
-        // remaining bytes as "everything past the data region" and
-        // truncate them below before appending the fresh footer.
-        if (offset + segment.BlockHeader.encoded_size > file_size) break;
-
-        const hdr_read = try file.readPositionalAll(io, &body_buf, offset);
-        if (hdr_read != segment.BlockHeader.encoded_size) return error.UnexpectedEOF;
-
-        const header = segment.BlockHeader.deserialize(&body_buf);
-        if (header.data_len > limits.MAX_BLOCK_DATA_LEN) return error.BlockTooLarge;
-
-        // v2 block layout: header(92) + data_len bytes.
-        // v3 block layout: header(92) + nonce(12) + tag(16) + data_len bytes (ciphertext).
-        const block_total: u64 = if (is_v3)
-            segment.BlockHeader.encoded_size + segment.ENCRYPTION_NONCE_SIZE +
-                segment.ENCRYPTION_TAG_SIZE + header.data_len
-        else
-            segment.BlockHeader.encoded_size + header.data_len;
-
-        if (offset + block_total > file_size) {
-            // Truncated block (or a partial footer that happened to
-            // decode as a giant block). Stop here and let the writer
-            // place the footer at `data_end` — the partial bytes are
-            // truncated away.
-            break;
-        }
-
-        const block_header_offset = offset;
-        const gop = try series_index.getOrPut(allocator, header.series_id);
-        if (gop.found_existing) {
-            gop.value_ptr.block_count += 1;
-        } else {
-            gop.value_ptr.* = .{
-                .series_id = header.series_id,
-                .first_block_offset = block_header_offset,
-                .block_count = 1,
-            };
-        }
-
-        offset += block_total;
-        data_end = offset;
-    }
-
-    // 3) If the file has no data blocks at all (magic-only or
-    // entirely-garbage trailing bytes after magic), do not emit a
-    // footer — matches the writer's `entry_count == 0` skip.
-    if (series_index.count() == 0) {
-        // Still truncate any garbage trailing the magic so subsequent
-        // operations see a clean magic-only file.
-        if (file_size > post_magic) {
-            try file.setLength(io, post_magic);
-            try file.sync(io);
-        }
+    // 3) No footer for a file without blocks, nor for interleaved series
+    // (which a footer cannot describe) — matches the writer.
+    if (layout.entries.len == 0 or layout.interleaved) {
         return .{ .already_indexed = false, .upgraded = false, .bytes_appended = 0, .series_count = 0 };
     }
 
-    // 4) Truncate any post-block bytes (partial footer suffix from a
-    // crashed prior run, or never-flushed trailing garbage) so the
-    // fresh footer lands immediately after the last data block.
-    if (file_size > data_end) {
-        try file.setLength(io, data_end);
-    }
+    // 4) Write the footer over what is left of an earlier one; it is at
+    // least as long.
+    const footer = try segment.encodeFooter(allocator, layout.entries, layout.data_end);
+    defer allocator.free(footer);
+    try file.writePositionalAll(io, footer, layout.data_end);
 
-    // 5) Build the canonical footer body + sentinel tail in memory,
-    // then `writePositionalAll` it at `data_end`. We use positional
-    // writes so we never have to fight `pos` semantics across the
-    // `setLength` above.
-    const entry_count: u32 = @intCast(series_index.count());
-    const entries = try allocator.alloc(segment.FooterEntry, entry_count);
-    defer allocator.free(entries);
-
-    var idx: usize = 0;
-    var map_it = series_index.iterator();
-    while (map_it.next()) |kv| {
-        entries[idx] = kv.value_ptr.*;
-        idx += 1;
-    }
-    std.debug.assert(idx == entry_count);
-
-    std.mem.sort(segment.FooterEntry, entries, {}, struct {
-        fn lessThan(_: void, a: segment.FooterEntry, b: segment.FooterEntry) bool {
-            return a.series_id < b.series_id;
-        }
-    }.lessThan);
-
-    const body_bytes: usize = 4 + @as(usize, entry_count) * segment.FooterEntry.encoded_size + 4;
-    const body = try allocator.alloc(u8, body_bytes);
-    defer allocator.free(body);
-
-    std.mem.writeInt(u32, body[0..4], entry_count, .little);
-    var pos: usize = 4;
-    for (entries) |e| {
-        e.serialize(body[pos..][0..segment.FooterEntry.encoded_size]);
-        pos += segment.FooterEntry.encoded_size;
-    }
-    var hasher = Crc32C.init();
-    hasher.update(body[0..pos]);
-    const crc = hasher.final();
-    std.mem.writeInt(u32, body[pos..][0..4], crc, .little);
-    pos += 4;
-    std.debug.assert(pos == body_bytes);
-
-    try file.writePositionalAll(io, body, data_end);
-
-    var tail: [segment.FOOTER_TAIL_SIZE]u8 = undefined;
-    std.mem.writeInt(u64, tail[0..8], data_end, .little);
-    std.mem.writeInt(u64, tail[8..16], segment.FOOTER_MAGIC, .little);
-    try file.writePositionalAll(io, &tail, data_end + body_bytes);
-
-    // 6) fsync per segment. Migrating 1000 segments in memory and
+    // 5) fsync per segment. Migrating 1000 segments in memory and
     // crashing before fsync would leave operators with a corrupt
     // data_dir; the per-segment fsync trades raw throughput for the
     // crash-safety invariant the rest of the engine relies on.
@@ -489,8 +382,8 @@ pub fn migrateSegmentFooter(
     return .{
         .already_indexed = false,
         .upgraded = true,
-        .bytes_appended = body_bytes + segment.FOOTER_TAIL_SIZE,
-        .series_count = entry_count,
+        .bytes_appended = footer.len,
+        .series_count = @intCast(layout.entries.len),
     };
 }
 
@@ -501,12 +394,15 @@ pub fn migrateSegmentFooter(
 const gorilla = @import("encoding/gorilla.zig");
 
 /// Test helper — hand-craft a TSSEG001 segment file containing one
-/// block. We can't use `SegmentWriter` because the writer emits v2.
+/// block. We can't use `SegmentWriter`, and `payload` must hold
+/// `points` as an earlier version encoded them: v1 predates the
+/// payload format that `GorillaEncoder` writes now.
 fn writeV1Segment(
     allocator: Allocator,
     path: []const u8,
     series_id: types.SeriesId,
     points: []const types.Point,
+    data: []const u8,
 ) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const f = try std.Io.Dir.cwd().createFile(io, path, .{
@@ -520,8 +416,6 @@ fn writeV1Segment(
     var encoder = try gorilla.GorillaEncoder.initForPoints(allocator, points.len);
     defer encoder.deinit();
     for (points) |p| try encoder.encodePoint(p);
-    const data = try encoder.getCompressedData(allocator);
-    defer allocator.free(data);
 
     // Build the body using the same serializeBody path as v2 (the body
     // is byte-identical between formats).
@@ -558,7 +452,10 @@ test "migration: v1 -> v2 round-trip via SegmentReader" {
         .{ .ts = 300, .value = 3 },
         .{ .ts = 400, .value = 4 },
     };
-    try writeV1Segment(allocator, v1_path, 42, &pts);
+    // Written by the v0.2.27 encoder.
+    var payload: [43]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&payload, "00000000000000640000000000000001c648000000000000000d0000000000000000a00000000000000070");
+    try writeV1Segment(allocator, v1_path, 42, &pts, &payload);
 
     // Migrate.
     const block_count = try migrateSegment(allocator, v1_path, v2_path);
@@ -723,8 +620,8 @@ test "P-ALGO-001 migration: retrofits footer onto pre-existing segment" {
 
     const data_end = try writeV2SegmentWithoutFooter(allocator, seg_path, &.{
         .{ .series_id = 7, .points = &pts_a },
-        .{ .series_id = 9, .points = &pts_b },
         .{ .series_id = 7, .points = &pts_a },
+        .{ .series_id = 9, .points = &pts_b },
     });
 
     // Before migration, the reader must report no footer.
@@ -905,7 +802,7 @@ test "P-ALGO-001 migration: crash mid-write recovery via partial-footer truncati
     // the footer (so the trailing bytes do NOT match FOOTER_MAGIC).
     // The migration must:
     //   (a) detect the missing magic and re-enter the upgrade path,
-    //   (b) truncate the corrupt suffix before appending,
+    //   (b) replace the partial footer,
     //   (c) produce a valid footer that round-trips through
     //       SegmentReader.
     const allocator = std.testing.allocator;
@@ -924,15 +821,20 @@ test "P-ALGO-001 migration: crash mid-write recovery via partial-footer truncati
         .{ .series_id = 22, .points = &pts },
     });
 
-    // Append 32 bytes of garbage past the last data block — simulates
-    // a partial footer left by a crashed prior run. Crucially the
-    // trailing 8 bytes are NOT FOOTER_MAGIC, so the reader's EOF probe
-    // sees "no footer" and the migration sees "needs upgrade".
+    // Append the first 32 bytes of the footer — what a crashed prior run
+    // can leave. Crucially the trailing 8 bytes are NOT FOOTER_MAGIC, so
+    // the reader's EOF probe sees "no footer" and the migration sees
+    // "needs upgrade".
     {
+        const entries = [_]segment.FooterEntry{
+            .{ .series_id = 11, .first_block_offset = segment.SEGMENT_MAGIC.len, .block_count = 1 },
+            .{ .series_id = 22, .first_block_offset = segment.SEGMENT_MAGIC.len + (data_end - segment.SEGMENT_MAGIC.len) / 2, .block_count = 1 },
+        };
+        const footer = try segment.encodeFooter(allocator, &entries, data_end);
+        defer allocator.free(footer);
         const f = try std.Io.Dir.cwd().openFile(io, seg_path, .{ .mode = .read_write });
         defer f.close(io);
-        const garbage: [32]u8 = @splat(0xAB);
-        try f.writePositionalAll(io, &garbage, data_end);
+        try f.writePositionalAll(io, footer[0..32], data_end);
         try f.sync(io);
     }
 
@@ -952,8 +854,8 @@ test "P-ALGO-001 migration: crash mid-write recovery via partial-footer truncati
     try std.testing.expectEqual(@as(u32, 2), results[0].series_count);
 
     // The reader now sees a valid footer pointing at the SAME data_end
-    // as the original write — proving the migration truncated the
-    // garbage suffix before appending.
+    // as the original write — proving the migration replaced the
+    // partial footer.
     var r = try segment.SegmentReader.init(allocator, seg_path);
     defer r.deinit();
     try std.testing.expect(r.footer != null);

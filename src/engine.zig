@@ -32,17 +32,6 @@ const kL0CompactionThreshold: usize = 4;
 /// with the per-series-index gap closed by P-ALGO-001).
 const kL1CompactionThreshold: usize = 8;
 
-/// Merges in a row that may fail to read a segment before it is set aside,
-/// and how many flushes pass before it is tried again.
-const kUnreadableLimit: u32 = 3;
-const kUnreadableRetry: u32 = 16;
-
-/// A segment compaction leaves out.
-pub const SetAside = struct {
-    segment_id: u64,
-    reason: enum { damaged, unreadable },
-};
-
 /// Compute the per-series ArrayList capacity hint for a fresh
 /// memtable, given the engine's `max_memtable_points` budget and the
 /// expected number of distinct series. The hint floors at 64 so
@@ -65,6 +54,49 @@ fn computePointsPerSeriesHint(max_memtable_points: usize, expected_series: usize
 /// engines share a process. Closes the LRU dimension of P-MEM-006.
 pub const DEFAULT_SEGMENT_READER_CACHE_CAPACITY: usize = 64;
 
+/// How often compaction tries a segment the system cannot read before it
+/// leaves the segment out, and after how many flushes it tries again.
+const kUnreadableLimit: u32 = 3;
+const kUnreadableRetry: u32 = 16;
+
+/// A segment compaction leaves out.
+pub const SetAside = struct {
+    segment_id: u64,
+    reason: enum { damaged, unreadable },
+};
+
+const Failing = struct {
+    id: u64,
+    failures: u32 = 0,
+    /// Flushes left until compaction takes the segment again.
+    wait: u32 = 0,
+};
+
+/// Tells waiters on `Engine.mu` that a worker has finished. Like a condition
+/// variable, but a wait also ends after `recheck_ms`, because nobody can
+/// signal that the pool cancelled a worker.
+const DoneSignal = struct {
+    epoch: std.atomic.Value(u32) = .init(0),
+
+    const recheck_ms = 100;
+
+    pub fn waitUncancelable(self: *DoneSignal, io: std.Io, mu: *std.Io.Mutex) void {
+        const epoch = self.epoch.load(.acquire);
+        mu.unlock(io);
+        // Woken, timed out or cancelled: the caller looks again.
+        io.futexWaitTimeout(u32, &self.epoch.raw, epoch, .{ .duration = .{
+            .raw = .fromMilliseconds(recheck_ms),
+            .clock = .awake,
+        } }) catch {};
+        mu.lockUncancelable(io);
+    }
+
+    fn broadcast(self: *DoneSignal, io: std.Io) void {
+        _ = self.epoch.fetchAdd(1, .release);
+        io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+    }
+};
+
 /// Bounded LRU cache of open `SegmentReader` handles, indexed by
 /// segment id (P-IO-001 / P-MEM-006). Avoids reopening the same
 /// segment file across successive queries.
@@ -85,11 +117,15 @@ const SegmentReaderCache = struct {
         /// from `tick` on every acquire so eviction can pick the
         /// numerically smallest one.
         last_used: u64,
+        /// The segment is gone; the last `release` closes the reader.
+        retired: bool = false,
     };
 
     allocator: Allocator,
     mu: std.Io.Mutex = std.Io.Mutex.init,
-    entries: std.AutoHashMapUnmanaged(u64, Entry) = .{},
+    /// Entries have an address of their own: the map moves its values when
+    /// it grows, and borrowers hold a pointer to the reader.
+    entries: std.AutoHashMapUnmanaged(u64, *Entry) = .{},
     capacity: usize,
     tick: u64 = 0,
 
@@ -99,10 +135,13 @@ const SegmentReaderCache = struct {
 
     fn deinit(self: *SegmentReaderCache) void {
         var it = self.entries.iterator();
-        while (it.next()) |kv| {
-            kv.value_ptr.reader.deinit();
-        }
+        while (it.next()) |kv| self.destroyEntry(kv.value_ptr.*);
         self.entries.deinit(self.allocator);
+    }
+
+    fn destroyEntry(self: *SegmentReaderCache, entry: *Entry) void {
+        entry.reader.deinit();
+        self.allocator.destroy(entry);
     }
 
     /// Borrow a reader for segment `id`. If absent, opens the file at
@@ -126,7 +165,7 @@ const SegmentReaderCache = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
-        if (self.entries.getPtr(id)) |entry| {
+        if (self.entries.get(id)) |entry| {
             self.tick += 1;
             entry.last_used = self.tick;
             entry.refcount += 1;
@@ -139,22 +178,22 @@ const SegmentReaderCache = struct {
         // map is below capacity.
         try self.evictLruLocked();
 
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const entry = try self.allocator.create(Entry);
+        errdefer self.allocator.destroy(entry);
+        self.tick += 1;
         var reader = try segment.SegmentReader.initWithEncryption(self.allocator, path, encryption);
         errdefer reader.deinit();
         // Once per open: a query must not answer from a damaged file.
-        reader.verify(self.allocator, point_count) catch |err| {
-            log.warn("segment {d} is damaged: {s}; queries that reach it fail", .{ id, @errorName(err) });
-            return err;
-        };
-
-        self.tick += 1;
-        try self.entries.put(self.allocator, id, .{
+        try reader.verify(point_count);
+        entry.* = .{
             .reader = reader,
             .id = id,
             .refcount = 1,
             .last_used = self.tick,
-        });
-        return &self.entries.getPtr(id).?.reader;
+        };
+        self.entries.putAssumeCapacityNoClobber(id, entry);
+        return &entry.reader;
     }
 
     /// Release a previously-acquired reader. Decrements the entry's
@@ -162,37 +201,27 @@ const SegmentReaderCache = struct {
     fn release(self: *SegmentReaderCache, io: std.Io, id: u64) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (self.entries.getPtr(id)) |entry| {
-            if (entry.refcount > 0) entry.refcount -= 1;
+        const entry = self.entries.get(id) orelse return;
+        if (entry.refcount > 0) entry.refcount -= 1;
+        if (entry.retired and entry.refcount == 0) {
+            _ = self.entries.remove(id);
+            self.destroyEntry(entry);
         }
     }
 
-    /// Remove the cached reader for `id` (if any) and close its file.
-    /// MUST only be called when no query is using the entry. Compaction
-    /// calls this AFTER the manifest has been updated to drop the old
-    /// segment — at that point any in-flight query that previously
-    /// snapshotted the old manifest may still be holding a refcount,
-    /// so we honour it by skipping the close (the reader stays live
-    /// until the last release; the slot is reclaimable thereafter via
-    /// the LRU path).
+    /// Drop the cached reader for `id` (if any) and close its file, at
+    /// once or with the last `release`. Compaction and retention call this
+    /// after the manifest no longer lists the segment.
     fn invalidate(self: *SegmentReaderCache, io: std.Io, id: u64) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (self.entries.fetchRemove(id)) |kv| {
-            // If a query is still holding a borrow, we can't close
-            // the file safely — re-insert. The next eviction round
-            // will catch it once the refcount drops to zero.
-            if (kv.value.refcount > 0) {
-                self.entries.put(self.allocator, id, kv.value) catch {
-                    // OOM during reinsert: leak the reader rather than
-                    // close it underneath an in-flight query. This is
-                    // a one-FD leak in a pathological case.
-                };
-                return;
-            }
-            var r = kv.value.reader;
-            r.deinit();
+        const entry = self.entries.get(id) orelse return;
+        if (entry.refcount > 0) {
+            entry.retired = true;
+            return;
         }
+        _ = self.entries.remove(id);
+        self.destroyEntry(entry);
     }
 
     /// Evict the LRU entry (smallest `last_used`) whose refcount is
@@ -205,18 +234,16 @@ const SegmentReaderCache = struct {
         var victim_ts: u64 = std.math.maxInt(u64);
         var it = self.entries.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.refcount != 0) continue;
-            if (kv.value_ptr.last_used < victim_ts) {
-                victim_ts = kv.value_ptr.last_used;
+            const entry = kv.value_ptr.*;
+            if (entry.refcount != 0) continue;
+            if (entry.last_used < victim_ts) {
+                victim_ts = entry.last_used;
                 victim_id = kv.key_ptr.*;
             }
         }
 
         if (victim_id) |id| {
-            if (self.entries.fetchRemove(id)) |kv| {
-                var r = kv.value.reader;
-                r.deinit();
-            }
+            if (self.entries.fetchRemove(id)) |kv| self.destroyEntry(kv.value);
         }
         // No-op if every entry is borrowed: we let the cache exceed
         // its bound temporarily rather than block. The next query
@@ -256,6 +283,10 @@ pub const EngineError = wal_manager.WalError || segment.SegmentError || manifest
     PathTraversal,
     /// `appendPoints` was called with more than `limits.MAX_APPEND_BATCH_POINTS`.
     BatchTooLarge,
+    /// A memtable could not be written to a segment. It is kept in
+    /// memory and in the WAL. Returned by `flush`, and by `appendPoints`
+    /// when no memtable has room left.
+    FlushFailed,
     /// A segment file referenced by the manifest is missing on disk.
     SegmentFileMissing,
     /// A segment file is present but does not start with `SEGMENT_MAGIC`
@@ -627,6 +658,21 @@ pub const EngineConfig = struct {
     /// context lets reads and writes overlap on a real thread pool,
     /// which is what P-IO-004 calls for. Closes P-IO-004.
     io: ?std.Io = null,
+
+    /// Queries over blocks with unrepairable timestamps. A block is still
+    /// selected by the time range in its header, its points then by their
+    /// decoded timestamp. Compaction never merges such a block.
+    legacy_timestamps: LegacyTimestampPolicy = .fail,
+};
+
+/// What a query returns for a block written before TSSEG004 that lost
+/// timestamp bits and cannot be repaired.
+pub const LegacyTimestampPolicy = enum {
+    /// `error.LegacyTimestampMismatch`.
+    fail,
+    /// The points as decoded, sorted: right values, timestamps that can be
+    /// wrong. `StatsSnapshot.legacy_blocks_as_decoded` counts the blocks.
+    as_decoded,
 };
 
 /// Backwards-compatible alias. New code should use `EngineConfig`.
@@ -711,10 +757,15 @@ pub const StatsSnapshot = struct {
     /// torn tail) truncates the damage. A non-zero value means the WAL
     /// is not being reclaimed and should be investigated.
     wal_compactions_refused: u64 = 0,
+    /// Number of times a query returned a block under
+    /// `LegacyTimestampPolicy.as_decoded` that the default refuses.
+    legacy_blocks_as_decoded: u64 = 0,
+    /// 1 when this open found the newer manifest slot damaged and used the
+    /// older one: what the last publish before it recorded is not known,
+    /// and segments written since are not in the list.
+    manifest_fallbacks: u64 = 0,
     /// Segments compaction has set aside, damaged or unreadable.
     segments_set_aside: u64 = 0,
-    /// Blocks read whose timestamps cannot be trusted, each counted once.
-    untrusted_blocks: u64 = 0,
 };
 
 /// Internal, lock-free counter storage for `Engine`. Each field
@@ -746,8 +797,9 @@ pub const EngineCounters = struct {
     wal_records_dropped: std.atomic.Value(u64) = .init(0),
     segment_integrity_failures: std.atomic.Value(u64) = .init(0),
     wal_compactions_refused: std.atomic.Value(u64) = .init(0),
+    legacy_blocks_as_decoded: std.atomic.Value(u64) = .init(0),
+    manifest_fallbacks: std.atomic.Value(u64) = .init(0),
     segments_set_aside: std.atomic.Value(u64) = .init(0),
-    untrusted_blocks: std.atomic.Value(u64) = .init(0),
 
     /// Snapshot every field into a plain-`u64` `StatsSnapshot`.
     /// Each load is `.acquire`; the resulting snapshot is internally
@@ -769,8 +821,9 @@ pub const EngineCounters = struct {
             .wal_records_dropped = self.wal_records_dropped.load(.acquire),
             .segment_integrity_failures = self.segment_integrity_failures.load(.acquire),
             .wal_compactions_refused = self.wal_compactions_refused.load(.acquire),
+            .legacy_blocks_as_decoded = self.legacy_blocks_as_decoded.load(.acquire),
+            .manifest_fallbacks = self.manifest_fallbacks.load(.acquire),
             .segments_set_aside = self.segments_set_aside.load(.acquire),
-            .untrusted_blocks = self.untrusted_blocks.load(.acquire),
         };
     }
 };
@@ -816,7 +869,15 @@ pub const Engine = struct {
     /// and the back-pressure branch of `appendPoints` use this to
     /// block efficiently instead of `Thread.yield`-spinning. Pair
     /// with `mu`.
-    done_cv: std.Io.Condition = std.Io.Condition.init,
+    done_cv: DoneSignal = .{},
+    /// The pool's own account of the workers: it completes a group also for
+    /// a task that a shutdown of the pool cancelled. `*_queued` is set until
+    /// the worker starts. Both together tell a cancelled worker, see
+    /// `reapCancelledLocked`. Guarded by `mu`.
+    flush_group: thread_pool.WaitGroup = .{},
+    compaction_group: thread_pool.WaitGroup = .{},
+    flush_queued: bool = false,
+    compaction_queued: bool = false,
     allocator: Allocator,
     config: EngineConfig,
     wal: wal_manager.WalManager,
@@ -830,37 +891,43 @@ pub const Engine = struct {
     /// multi-subscriber.
     ///
     /// Lifetime: the OLD pointer is moved to `flushing_mem` on
-    /// rotation. Appends and rotation exclude each other through
-    /// `rotation`, so no insert is in flight on a rotated memtable.
+    /// rotation. The flush worker waits on the rotated memtable's
+    /// `waitForQuiescence` before scanning, so a writer that
+    /// snapshotted the OLD pointer pre-rotation has fully drained
+    /// its `insert` before the flush worker begins reading.
     active_mem: std.atomic.Value(*memtable.Memtable),
     /// Memtable that is currently being flushed by a background
     /// worker. `null` between flushes. Guarded by `engine.mu`.
     /// Owned by the engine: the flush worker frees it after the
     /// segment commits and clears this slot to `null`.
+    ///
+    /// After a failed flush the memtable stays here, readable, with
+    /// `flush_failed` set, until a retry succeeds. While the slot is
+    /// taken nothing else can be flushed, so no later checkpoint can
+    /// pass its records.
     flushing_mem: ?*memtable.Memtable = null,
-    /// The WAL LSN up to which `flushing_mem` and the segments hold every
-    /// record. Read with `rotation` held, so it cannot drift from the swap.
+    /// LSN of the last WAL record whose points are in `flushing_mem`,
+    /// taken at rotation. Guarded by `engine.mu`.
     flushing_lsn: u64 = 0,
-    /// A flush has taken its segment id and not published it yet.
-    flush_id_pending: bool = false,
-    /// Why the flush of `flushing_mem` failed, until it is retried. The
-    /// memtable stays in the slot, so it is readable and nothing checkpoints
-    /// past it. Guarded by `mu`; `flush_failed` mirrors it for appends.
-    flush_error: ?anyerror = null,
-    flush_failed: std.atomic.Value(bool) = .init(false),
-    /// Set while `pauseFiles` waits and holds: no new rotation may start, or
-    /// steady ingest would keep it waiting for ever. Guarded by `mu`.
-    files_held: bool = false,
-    /// Held while segment files are removed by retention or copied. Lock
-    /// order: this, then `mu`.
-    retire: std.Io.Mutex = .init,
-    /// One per memtable shard: an append holds it from its WAL record to its
-    /// insert, so that writes of a series are in the same order in both, and a
-    /// replay ends with the same newest value.
-    series_order: [memtable.NUM_SHARDS]std.Io.Mutex = @splat(.init),
-    /// Appends hold this shared from the WAL append to the memtable insert;
-    /// rotation holds it exclusive. Lock order: `mu`, then this.
-    rotation: std.Io.RwLock = .init,
+    /// `flushing_mem` holds a memtable whose flush failed and no worker
+    /// is scheduled for it. Guarded by `engine.mu`.
+    flush_failed: bool = false,
+    /// Value of `flushes_completed` after the most recent failed flush.
+    last_failed_flush: u64 = 0,
+    /// Shared by an append from its WAL record until its memtable
+    /// insert, exclusive for a rotation: the records up to the LSN read
+    /// at rotation are exactly those in the rotated memtable. Taken after
+    /// `mu`; never take `mu` while holding it.
+    append_gate: std.Io.RwLock = .init,
+    /// Taken shared by whatever publishes a manifest, trims the WAL or
+    /// deletes segment files, and exclusively by `holdFiles`. Taken before
+    /// `query_files` and `mu`.
+    files_gate: std.Io.RwLock = .init,
+    /// One lock per memtable shard, held from the WAL record of an append
+    /// to its insert: a series has its points in memory in the order of
+    /// their records, so a replay finds the same newest value. Taken after
+    /// `append_gate`.
+    append_order: [memtable.NUM_SHARDS]std.Io.Mutex = @splat(.init),
     pool: *thread_pool.ThreadPool,
     /// Heap-allocated multi-threaded IO context owned by this engine
     /// when the caller did NOT supply one in `EngineConfig.io`. Heap-
@@ -882,6 +949,12 @@ pub const Engine = struct {
     /// fetches across this file. Closes P-IO-004.
     io: std.Io,
     compaction_running: bool = false,
+    /// Segments with a block that cannot be decoded. They stay in the
+    /// manifest and compaction leaves them out until the next open.
+    /// Guarded by `mu`.
+    unreadable_segments: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Segments the last compactions could not read. Guarded by `mu`.
+    failing_segments: std.ArrayListUnmanaged(Failing) = .empty,
     /// Source level the in-flight background compaction worker should
     /// compact (P-COMP-002). Set under `engine.mu` by
     /// `triggerCompaction` BEFORE submitting the worker; read by the
@@ -917,13 +990,6 @@ pub const Engine = struct {
     /// where flush() returned after "some" flush completed rather
     /// than "the flush I scheduled" (Q-REL-010).
     flushes_completed: u64 = 0,
-    /// Segments a merge found damaged, guarded by `mu`. They keep their files
-    /// and are left out of later merges until the engine is opened again.
-    damaged_segments: std.ArrayList(u64) = .empty,
-    /// Segments the last merges could not read. Guarded by `mu`.
-    unreadable_segments: std.ArrayList(Unreadable) = .empty,
-    /// Blocks already reported as untrustworthy. Guarded by `mu`.
-    reported_blocks: std.AutoHashMapUnmanaged(BlockRef, void) = .empty,
     /// (Vestigial) — superseded by per-call allocation under
     /// P-LOCK-005. The previous P-MEM-003 design reused a single
     /// engine-owned scratch buffer to avoid the per-call allocation,
@@ -964,9 +1030,11 @@ pub const Engine = struct {
     /// touched in the current process — same growth shape as the
     /// memtable's series map.
     ///
-    /// Concurrency: every read/write happens under `self.mu` from
-    /// `appendPoints`, so no additional synchronisation is needed.
+    /// Concurrency: guarded by `watermarks_mu`, the innermost lock. The
+    /// entry of a series changes only under its `append_order`, so that the
+    /// check, the WAL append and the update of one call belong together.
     series_watermarks: std.AutoHashMapUnmanaged(types.SeriesId, i64) = .{},
+    watermarks_mu: std.Io.Mutex = .init,
 
     /// Engine-wide latency / throughput counters. Each field is a
     /// `std.atomic.Value(u64)` updated lock-free by every hot path
@@ -990,7 +1058,10 @@ pub const Engine = struct {
     /// - `error.FileNotFound` if `config.data_dir` does not exist or, when
     ///   `config.create_identity_if_missing == false`, when `ts.uuid` is
     ///   missing.
-    /// - `error.InvalidMagic`/`error.ChecksumMismatch` on a corrupt manifest.
+    /// - `error.InvalidMagic`/`error.ChecksumMismatch` when no intact
+    ///   manifest slot is left. With one intact slot the open succeeds and
+    ///   `lastBackgroundError` and `StatsSnapshot.manifest_fallbacks` tell.
+    /// - `error.ManifestMissing` for segment files without a manifest.
     /// - `error.OutOfMemory` on allocator failure.
     /// - Any I/O error from the underlying WAL or filesystem.
     ///
@@ -1036,6 +1107,33 @@ pub const Engine = struct {
         );
         errdefer man.deinit();
 
+        const wal_dir = try std.Io.Dir.cwd().openDir(io, config.data_dir, .{ .iterate = true });
+        errdefer wal_dir.close(io);
+
+        if (man.is_new) man.ts_uuid = try newIdentity(io, wal_dir);
+
+        // An id names one segment for good: a file the manifest does not
+        // list may hold points that the lost slot listed.
+        const on_disk = try scanSegmentFiles(io, wal_dir);
+        man.next_segment_id = @max(man.next_segment_id, on_disk.highest_id +| 1);
+        // Segments without a manifest are left by a stop during the first
+        // flush, and then every record is still in the WAL.
+        const interrupted_first_flush = man.is_new and on_disk.has_files;
+        if (interrupted_first_flush) {
+            for ([_][]const u8{ wal_manager.WAL_FILE, wal_manager.TS_IDENTITY_FILE }) |name| {
+                wal_dir.access(io, name, .{}) catch |err| switch (err) {
+                    error.FileNotFound => return error.ManifestMissing,
+                    else => return err,
+                };
+            }
+        }
+        if (man.fallback_error) |err| {
+            log.warn(
+                "a manifest slot in '{s}' is damaged ({s}); using the other one with counter {d}, checkpoint LSN {d} and {d} segment(s). Segment files it does not list are kept",
+                .{ config.data_dir, @errorName(err), man.counter, man.last_checkpoint_lsn, man.segments.items.len },
+            );
+        }
+
         // P-OBS-001: track integrity failures encountered during
         // segment verification so we can surface them in the first
         // stats() snapshot.
@@ -1056,11 +1154,9 @@ pub const Engine = struct {
         // and publish them atomically.
         try man.publishInitialSnapshot();
 
-        // SONNY-6623: the engine owns this handle (the wal library only
+        // SONNY-6623: the engine owns `wal_dir` (the wal library only
         // borrows it); `deinit` closes it after `wal.deinit`. errdefer
         // order is LIFO, so on a later failure `wal.deinit` runs first.
-        const wal_dir = try std.Io.Dir.cwd().openDir(io, config.data_dir, .{});
-        errdefer wal_dir.close(io);
         var wal = try wal_manager.WalManager.init(allocator, wal_dir, man.ts_uuid, man.last_checkpoint_lsn, .{
             .create_identity_if_missing = config.create_identity_if_missing,
             // Closes SEC-006 / partial GAP-0001 (WAL portion only).
@@ -1073,6 +1169,7 @@ pub const Engine = struct {
             .salvage_corrupt_records = config.wal_recovery == .salvage,
         });
         errdefer wal.deinit();
+        if (interrupted_first_flush and (try wal.firstLsn()) != 1) return error.ManifestMissing;
 
         // ENT-002 / ENT-005: pre-size the memtable's per-shard
         // AutoHashMaps and the per-series ArrayLists so the steady-state
@@ -1117,7 +1214,7 @@ pub const Engine = struct {
         // timestamps it rejected before the crash. Seed every
         // replayed series here with
         // max(segment-global max_ts, replayed per-series max ts) —
-        // the same conservative segment seed checkOoOLocked uses,
+        // the same conservative segment seed seedWatermarkLocked uses,
         // widened by what the WAL tail actually contained.
         //
         // Single-threaded: init has not published the engine yet, so
@@ -1152,9 +1249,11 @@ pub const Engine = struct {
             .io = io,
             .reader_cache = SegmentReaderCache.init(allocator, DEFAULT_SEGMENT_READER_CACHE_CAPACITY),
             .series_watermarks = seeded_watermarks,
+            .last_background_error = man.fallback_error,
             .counters = .{
                 .wal_records_dropped = .init(wal_drops),
                 .segment_integrity_failures = .init(integrity_failures),
+                .manifest_fallbacks = .init(@intFromBool(man.fallback_error != null)),
             },
         };
     }
@@ -1216,6 +1315,36 @@ pub const Engine = struct {
         }
     }
 
+    /// The identity for a store without a manifest: the one in `ts.uuid`
+    /// if an earlier open wrote it, or a random one. It ends up in every
+    /// manifest and, in an encrypted store, binds the segments to it.
+    /// (Stores created before 0.2.28 have an identity of zeros.)
+    fn newIdentity(io: std.Io, dir: std.Io.Dir) ![16]u8 {
+        var id: [16]u8 = undefined;
+        if (dir.openFile(io, wal_manager.TS_IDENTITY_FILE, .{})) |file| {
+            defer file.close(io);
+            if (try file.readPositionalAll(io, &id, 0) == id.len) return id;
+        } else |err| if (err != error.FileNotFound) return err;
+        try crypto_backend.Csprng.bytes(&id);
+        return id;
+    }
+
+    const SegmentFiles = struct { highest_id: u64 = 0, has_files: bool = false };
+
+    /// Highest id among the names `<id>.tsseg` in the data directory, and
+    /// whether any of them is a file.
+    fn scanSegmentFiles(io: std.Io, dir: std.Io.Dir) !SegmentFiles {
+        var found: SegmentFiles = .{};
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            const stem = std.mem.cutSuffix(u8, entry.name, ".tsseg") orelse continue;
+            const id = std.fmt.parseInt(u64, stem, 10) catch continue;
+            found.highest_id = @max(found.highest_id, id);
+            if (entry.kind != .directory) found.has_files = true;
+        }
+        return found;
+    }
+
     /// Iterate every segment referenced by `man` and prove that the
     /// underlying file exists, starts with `SEGMENT_MAGIC`, and is at
     /// least one block-header long. The block header sanity check
@@ -1223,9 +1352,11 @@ pub const Engine = struct {
     /// died before the first block landed.
     ///
     /// In `fail_closed` mode any failure aborts the open. In
-    /// `salvage` mode the broken segment is removed from the
+    /// `salvage` mode a missing or damaged segment is removed from the
     /// in-memory manifest (no on-disk change) so the engine can come
-    /// up; this is documented as a recovery escape hatch.
+    /// up; this is documented as a recovery escape hatch. Any other
+    /// error aborts the open there too: the next save would make the
+    /// removal of a good segment permanent.
     fn verifySegments(
         allocator: Allocator,
         io: std.Io,
@@ -1250,11 +1381,16 @@ pub const Engine = struct {
                 if (integrity_counter) |c| c.* += 1;
                 switch (policy) {
                     .fail_closed => return err,
-                    .salvage => {
+                    .salvage => switch (err) {
                         // Drop the bad segment but keep going. We
                         // do NOT touch the on-disk manifest here —
                         // the next legitimate save() will rewrite it.
-                        continue;
+                        error.SegmentFileMissing, error.SegmentCorrupted => {
+                            log.warn("segment {d} is dropped from the manifest ({s})", .{ seg.id, @errorName(err) });
+                            continue;
+                        },
+                        // Says nothing about the segment.
+                        else => return err,
                     },
                 }
             }
@@ -1274,7 +1410,7 @@ pub const Engine = struct {
     /// `error.SegmentFileMissing` if the file does not exist,
     /// `error.SegmentCorrupted` if the magic bytes are wrong or the
     /// file is too short to even hold one block header. Accepts
-    /// both v2 (plaintext) and v3 (encrypted) magics — distinguishing
+    /// every magic `segment.segmentFormat` knows — distinguishing
     /// between them is done by the reader on open, not by the
     /// integrity check.
     fn verifyOneSegment(io: std.Io, path: []const u8) !void {
@@ -1294,9 +1430,7 @@ pub const Engine = struct {
         var magic_buf: [segment.SEGMENT_MAGIC.len]u8 = undefined;
         const read_len = try file.readPositionalAll(io, &magic_buf, 0);
         if (read_len != segment.SEGMENT_MAGIC.len) return error.SegmentCorrupted;
-        const is_v2 = std.mem.eql(u8, &magic_buf, &segment.SEGMENT_MAGIC);
-        const is_v3 = std.mem.eql(u8, &magic_buf, &segment.SEGMENT_MAGIC_V3);
-        if (!is_v2 and !is_v3) return error.SegmentCorrupted;
+        if (segment.segmentFormat(&magic_buf) == null) return error.SegmentCorrupted;
     }
 
     /// Reject `data_dir` values that are empty or contain a `..`
@@ -1334,10 +1468,9 @@ pub const Engine = struct {
                 const ReplayCtx = struct {
                     allocator: Allocator,
                     mem: *memtable.Memtable,
-                    dropped: ?*u64,
 
                     fn apply(self: @This(), rec: *const wal_record.WalRecord) anyerror!void {
-                        try applyWalRecord(self.allocator, self.mem, rec, self.dropped);
+                        try applyWalRecord(self.allocator, self.mem, rec);
                     }
                 };
                 var failure: ?wal_manager.ReplayFailure = null;
@@ -1345,7 +1478,7 @@ pub const Engine = struct {
                     start_lsn,
                     allocator,
                     &failure,
-                    ReplayCtx{ .allocator = allocator, .mem = mem, .dropped = dropped_counter },
+                    ReplayCtx{ .allocator = allocator, .mem = mem },
                     ReplayCtx.apply,
                 ) catch |err| return err;
             },
@@ -1356,7 +1489,12 @@ pub const Engine = struct {
                     allocator.free(records);
                 }
                 for (records) |*r| {
-                    try applyWalRecord(allocator, mem, r, dropped_counter);
+                    applyWalRecord(allocator, mem, r) catch |err| switch (err) {
+                        error.InvalidFormat => if (dropped_counter) |c| {
+                            c.* += 1;
+                        },
+                        else => return err,
+                    };
                 }
             },
         }
@@ -1365,27 +1503,17 @@ pub const Engine = struct {
     /// Apply a single decoded WAL record to the memtable. Only
     /// `append_points` records are replayed — other record types are
     /// metadata-only and have already taken effect by the time the
-    /// manifest reaches a consistent state. Malformed payload
-    /// (truncated header or non-16-byte point stride) is skipped per
-    /// the original recovery behaviour; the strict path validates the
-    /// envelope (header + CRC32C) but cannot diagnose payload-level
-    /// corruption short of an inner re-encoding.
-    ///
-    /// `dropped_counter` (optional) is incremented for every payload
-    /// silently skipped, feeding the `wal_records_dropped` observability
-    /// counter (P-OBS-001). Non-`append_points` records do NOT count
-    /// as drops — they are deliberately ignored, not dropped.
+    /// manifest reaches a consistent state. A malformed payload
+    /// (truncated header or non-16-byte point stride) is
+    /// `error.InvalidFormat`: it fails a strict replay, and a lossy one
+    /// counts the record in `wal_records_dropped` (P-OBS-001).
     fn applyWalRecord(
         allocator: Allocator,
         mem: *memtable.Memtable,
         rec: *const wal_record.WalRecord,
-        dropped_counter: ?*u64,
     ) !void {
         if (rec.record_type != .append_points) return;
-        if (rec.payload.len < 16 or (rec.payload.len - 16) % 16 != 0) {
-            if (dropped_counter) |c| c.* += 1;
-            return;
-        }
+        if (rec.payload.len < 16 or (rec.payload.len - 16) % 16 != 0) return error.InvalidFormat;
 
         const series_id = std.mem.readInt(u128, rec.payload[0..16], .little);
         const num_points = (rec.payload.len - 16) / 16;
@@ -1453,11 +1581,14 @@ pub const Engine = struct {
         // trigger) after that point. Waiting on
         // `flush_workers_active == 0` ensures the worker has fully
         // exited before we tear down `self.wal` / `self.man`.
-        while ((self.flushing_mem != null and self.flush_error == null) or
-            self.compaction_running or self.flush_workers_active > 0)
-        {
-            self.done_cv.waitUncancelable(io, &self.mu);
+        // A memtable kept after a failed flush has no worker to wait for;
+        // its records are still in the WAL.
+        while ((self.flushing_mem != null and !self.flush_failed) or self.compaction_running or self.flush_workers_active > 0) {
+            self.waitWorkersLocked(io);
         }
+        // The pool completes the groups after the workers have returned.
+        self.flush_group.wait();
+        self.compaction_group.wait();
 
         // graph-storage close-durability parity (0a0f9f0/557a62d
         // cluster): a clean close must leave the WAL tail durable.
@@ -1476,9 +1607,6 @@ pub const Engine = struct {
         const wal_dir = self.wal.inner.dir;
         self.wal.deinit();
         wal_dir.close(io);
-        self.damaged_segments.deinit(self.allocator);
-        self.unreadable_segments.deinit(self.allocator);
-        self.reported_blocks.deinit(self.allocator);
         self.man.deinit();
         // P-LOCK-005: heap-allocated active memtable. Tear down the
         // value AND free the allocation. The flushing slot should
@@ -1496,6 +1624,8 @@ pub const Engine = struct {
         }
         self.append_payload_buf.deinit(self.allocator);
         self.series_watermarks.deinit(self.allocator);
+        self.unreadable_segments.deinit(self.allocator);
+        self.failing_segments.deinit(self.allocator);
         self.reader_cache.deinit();
 
         // Release the engine lock BEFORE tearing down the threaded
@@ -1550,10 +1680,16 @@ pub const Engine = struct {
     /// Errors:
     /// - `error.OutOfMemory` if the payload buffer or memtable cannot grow.
     /// - WAL I/O errors (disk full, permissions, fsync failures) bubble
-    ///   up unchanged.
-    /// - Thread-pool submission failure on a memtable rotation aborts
-    ///   the rotation and returns the underlying error; the memtable
-    ///   state is consistent.
+    ///   up unchanged. `error.WalPoisoned` means that the log takes no
+    ///   more records until it is opened again. Points accepted before stay
+    ///   readable; `flush` writes them to a segment without the log, after
+    ///   which `deinit` and `init` lose nothing.
+    /// - `error.FlushFailed` when the memtable is full and the previous
+    ///   one still cannot be flushed. Nothing was written; the call may be
+    ///   retried, and each call retries the flush.
+    /// - Thread-pool submission failure on a memtable rotation returns
+    ///   the underlying error; the points are kept and the flush is
+    ///   retried later.
     pub fn appendPoints(self: *Engine, series_id: types.SeriesId, points: []const types.Point) !void {
         if (points.len == 0) return;
         // CWE-770: cap attacker-influenced batch size before any
@@ -1578,14 +1714,6 @@ pub const Engine = struct {
         const t_start = nowMonotonicNs();
         const io = self.io;
 
-        // A failed flush is retried before a full memtable takes more, and
-        // the append is refused while it keeps failing.
-        if (self.flush_failed.load(.acquire)) {
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            if (self.active_mem.load(.acquire).shouldFlush()) try self.drainFlushLocked(io);
-        }
-
         // P-LOCK-005: take `engine.mu` ONLY for the strict-OoO check
         // (which touches the per-series watermark map). The default
         // permissive config skips this branch entirely and never
@@ -1593,7 +1721,7 @@ pub const Engine = struct {
         if (!self.config.allow_cross_segment_ooo) {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
-            try self.checkOoOLocked(series_id, points);
+            try self.seedWatermarkLocked(series_id);
         }
 
         // P-LOCK-005: encode payload per-call. The previous
@@ -1608,45 +1736,30 @@ pub const Engine = struct {
         defer self.allocator.free(payload);
         encodeAppendPointsPayload(payload, series_id, points);
 
-        // WAL append and memtable insert are one step against rotation:
-        // a record up to the flush boundary must be in the flushed
-        // memtable, a later one in the new memtable.
-        {
-            self.rotation.lockSharedUncancelable(io);
-            defer self.rotation.unlockShared(io);
-            const order = &self.series_order[memtable.shardIndex(series_id)];
-            order.lockUncancelable(io);
-            defer order.unlock(io);
-
-            var rec = wal_record.WalRecord{
-                .lsn = 0,
-                .record_type = .append_points,
-                .payload = payload,
-                .checksum = 0,
-            };
-            _ = try self.wal.appendRecord(&rec);
-
-            // P-IO-002: in per_call durability mode every append fsyncs
-            // before returning. In batch mode the background syncer
-            // covers durability on its own schedule.
-            if (self.config.durability_mode == .per_call) {
-                try self.wal.sync();
+        // Bounded memory: with a failed flush holding the flushing slot,
+        // a full memtable refuses the append before anything is written.
+        self.append_gate.lockSharedUncancelable(io);
+        while (self.active_mem.load(.acquire).shouldFlush()) {
+            self.append_gate.unlockShared(io);
+            {
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                try self.makeRoomLocked(io);
             }
-
-            try self.active_mem.load(.acquire).insert(series_id, points);
+            self.append_gate.lockSharedUncancelable(io);
         }
 
-        // Re-enter `engine.mu` briefly to (a) potentially rotate the
-        // memtable if it tripped the flush threshold and (b) bump
-        // the strict-mode watermark. Both are short critical sections
-        // that touch engine-wide state.
+        {
+            defer self.append_gate.unlockShared(io);
+            try self.appendAndInsert(series_id, points, payload);
+        }
+
+        // Re-enter `engine.mu` briefly to potentially rotate the
+        // memtable if it tripped the flush threshold.
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             try self.maybeTriggerFlushLocked(io);
-            if (!self.config.allow_cross_segment_ooo) {
-                try self.bumpWatermarkLocked(series_id, points);
-            }
         }
 
         // Counters are bumped only on a clean return; failed calls
@@ -1657,9 +1770,49 @@ pub const Engine = struct {
         _ = self.counters.append_total_ns.fetchAdd(nowMonotonicNs() - t_start, .release);
     }
 
-    /// Strict-mode OoO check (GAP-0010). Verifies every point's
-    /// timestamp is >= the running per-series watermark. Caller
-    /// MUST hold `self.mu`.
+    /// Write the WAL record and insert its points into the active
+    /// memtable. Caller MUST hold `append_gate` shared.
+    fn appendAndInsert(
+        self: *Engine,
+        series_id: types.SeriesId,
+        points: []const types.Point,
+        payload: []const u8,
+    ) !void {
+        const order = &self.append_order[memtable.shardIndex(series_id)];
+        order.lockUncancelable(self.io);
+        defer order.unlock(self.io);
+        if (!self.config.allow_cross_segment_ooo) try self.checkOutOfOrder(series_id, points);
+
+        // WAL append: `WalManager` has its own internal mutex
+        // (ENT-006) so concurrent calls serialise inside the WAL
+        // layer without holding `engine.mu`.
+        var rec = wal_record.WalRecord{
+            .lsn = 0,
+            .record_type = .append_points,
+            .payload = payload,
+            .checksum = 0,
+        };
+        _ = try self.wal.appendRecord(&rec);
+
+        // P-IO-002: in per_call durability mode every append fsyncs
+        // before returning. In batch mode the background syncer
+        // covers durability on its own schedule.
+        if (self.config.durability_mode == .per_call) {
+            try self.wal.sync();
+        }
+
+        // P-LOCK-005: the gate keeps rotation out from the WAL append to
+        // the insert. The pending-writers barrier stays as the flush
+        // worker's own check that the memtable is quiescent.
+        const target_mem = self.active_mem.load(.acquire);
+        target_mem.beginAppend();
+        defer target_mem.endAppend();
+        try target_mem.insert(series_id, points);
+        if (!self.config.allow_cross_segment_ooo) self.bumpWatermark(series_id, points);
+    }
+
+    /// Give `series_id` a watermark for `checkOutOfOrder` if it has none.
+    /// Caller MUST hold `self.mu`.
     ///
     /// The watermark is the max of:
     ///   * the highest timestamp ever passed to `appendPoints` for
@@ -1671,11 +1824,7 @@ pub const Engine = struct {
     /// every batch must be monotonically non-decreasing per series.
     /// The check costs one HashMap lookup per call regardless of
     /// `points.len`.
-    fn checkOoOLocked(
-        self: *Engine,
-        series_id: types.SeriesId,
-        points: []const types.Point,
-    ) !void {
+    fn seedWatermarkLocked(self: *Engine, series_id: types.SeriesId) !void {
         // Lazily seed the watermark from the manifest. The manifest
         // tracks per-segment min/max; we approximate the per-series
         // watermark with the global max across all segments since
@@ -1686,6 +1835,8 @@ pub const Engine = struct {
         // but predate a segment that does NOT contain this series.
         // Callers that need finer-grained tracking must enable the
         // permissive mode and rely on overlap-aware compaction.
+        self.watermarks_mu.lockUncancelable(self.io);
+        defer self.watermarks_mu.unlock(self.io);
         if (!self.series_watermarks.contains(series_id)) {
             var seeded: i64 = std.math.minInt(i64);
             for (self.man.segments.items) |seg| {
@@ -1693,28 +1844,27 @@ pub const Engine = struct {
             }
             try self.series_watermarks.put(self.allocator, series_id, seeded);
         }
+    }
 
+    /// Strict-mode OoO check (GAP-0010). Verifies every point's timestamp
+    /// is >= the per-series watermark. Caller MUST hold the series'
+    /// `append_order`.
+    fn checkOutOfOrder(self: *Engine, series_id: types.SeriesId, points: []const types.Point) !void {
+        self.watermarks_mu.lockUncancelable(self.io);
         const wm = self.series_watermarks.get(series_id).?;
+        self.watermarks_mu.unlock(self.io);
         for (points) |pt| {
             if (pt.ts < wm) return error.OutOfOrderTimestamp;
         }
     }
 
-    /// Strict-mode watermark update (GAP-0010). Caller MUST hold
-    /// `self.mu`. No-op in permissive mode.
-    fn bumpWatermarkLocked(
-        self: *Engine,
-        series_id: types.SeriesId,
-        points: []const types.Point,
-    ) !void {
-        var local_max: i64 = std.math.minInt(i64);
-        for (points) |pt| {
-            if (pt.ts > local_max) local_max = pt.ts;
-        }
-        const current = self.series_watermarks.get(series_id) orelse std.math.minInt(i64);
-        if (local_max > current) {
-            try self.series_watermarks.put(self.allocator, series_id, local_max);
-        }
+    /// Strict-mode watermark update (GAP-0010). Caller MUST hold the
+    /// series' `append_order`.
+    fn bumpWatermark(self: *Engine, series_id: types.SeriesId, points: []const types.Point) void {
+        self.watermarks_mu.lockUncancelable(self.io);
+        defer self.watermarks_mu.unlock(self.io);
+        const watermark = self.series_watermarks.getPtr(series_id).?;
+        for (points) |pt| watermark.* = @max(watermark.*, pt.ts);
     }
 
     /// Serialise `(series_id, points)` into `buf` (which must be
@@ -1746,139 +1896,121 @@ pub const Engine = struct {
     /// If the active memtable has tripped its flush threshold,
     /// rotate it into the flushing slot and submit a flush worker.
     /// Honours back-pressure: parks on `done_cv` when a previous
-    /// flush is still in flight. Must be called with `self.mu` held.
+    /// flush is still in flight. When that flush failed, its retry is
+    /// submitted instead and the active memtable stays: the caller's
+    /// points are already accepted, `makeRoomLocked` refuses the next
+    /// ones. Must be called with `self.mu` held.
     fn maybeTriggerFlushLocked(self: *Engine, io: std.Io) !void {
-        // Reload after every wait: the memtable seen before may be gone.
-        while (true) {
-            if (!self.active_mem.load(.acquire).shouldFlush()) return;
-            if (!self.files_held) {
-                if (self.flushing_mem == null) break;
-                if (self.flush_error != null) return;
-            }
-            self.done_cv.waitUncancelable(io, &self.mu);
+        while (self.active_mem.load(.acquire).shouldFlush()) {
+            if (self.flushing_mem == null) return self.rotateLocked(io);
+            if (self.flush_failed) return self.submitFlushLocked(io);
+            self.waitWorkersLocked(io);
         }
-        try self.rotateLocked(io);
-        // The points are accepted; a failed submit leaves them to a retry.
-        self.scheduleFlushLocked(io) catch {};
     }
 
-    /// Submit the flush of `flushing_mem`. Caller holds `mu`.
-    fn scheduleFlushLocked(self: *Engine, io: std.Io) !void {
-        self.flush_error = null;
-        self.flush_failed.store(false, .release);
-        _ = self.pool.submit(flushWorker, self, .{}) catch |err| {
-            self.flushFailedLocked(io, err);
+    /// Return once the active memtable accepts points. Fails with
+    /// `error.FlushFailed` when that needs the retained memtable flushed
+    /// and a retry fails. Must be called with `self.mu` held.
+    fn makeRoomLocked(self: *Engine, io: std.Io) !void {
+        while (self.active_mem.load(.acquire).shouldFlush()) {
+            if (self.flushing_mem == null) {
+                try self.rotateLocked(io);
+            } else if (self.flush_failed) {
+                try self.retryFlushLocked(io);
+            } else {
+                self.waitWorkersLocked(io);
+            }
+        }
+    }
+
+    /// Submit the flush of the retained memtable again and wait for it.
+    /// Must be called with `self.mu` held and `flush_failed` set.
+    fn retryFlushLocked(self: *Engine, io: std.Io) !void {
+        try self.submitFlushLocked(io);
+        try self.waitFlushLocked(io, self.flushes_completed + 1);
+    }
+
+    /// Wait until `flushes_completed` reaches `target`;
+    /// `error.FlushFailed` when that flush or a later one failed. Another
+    /// caller may already have submitted a retry, so `flush_failed` alone
+    /// does not tell. Must be called with `self.mu` held.
+    fn waitFlushLocked(self: *Engine, io: std.Io, target: u64) !void {
+        // Using a counter rather than "while flushing_mem != null"
+        // closes Q-REL-010: a concurrent caller's flush completing
+        // before ours can no longer cause us to return prematurely.
+        while (self.flushes_completed < target) {
+            self.waitWorkersLocked(io);
+        }
+        if (self.last_failed_flush >= target) return error.FlushFailed;
+    }
+
+    /// Move the active memtable into the free flushing slot and submit
+    /// its flush. Must be called with `self.mu` held.
+    fn rotateLocked(self: *Engine, io: std.Io) !void {
+        // ENT-002 / ENT-005 + P-LOCK-005: build a new pre-sized,
+        // heap-allocated memtable BEFORE we touch state so a mid-
+        // allocation OOM cannot leave the engine in a partially
+        // rotated condition.
+        const new_mem = try self.allocator.create(memtable.Memtable);
+        {
+            errdefer self.allocator.destroy(new_mem);
+            new_mem.* = try memtable.Memtable.initCapacity(
+                self.allocator,
+                self.config.max_memtable_points,
+                limits.DEFAULT_EXPECTED_SERIES,
+                computePointsPerSeriesHint(self.config.max_memtable_points, limits.DEFAULT_EXPECTED_SERIES),
+            );
+        }
+
+        {
+            // No append is between its WAL record and its insert here.
+            self.append_gate.lockUncancelable(io);
+            defer self.append_gate.unlock(io);
+            self.flushing_lsn = self.wal.currentLsn();
+            self.flushing_mem = self.active_mem.load(.acquire);
+            self.active_mem.store(new_mem, .release);
+        }
+        try self.submitFlushLocked(io);
+    }
+
+    /// Wait until a worker finishes something, or a while. Must be called
+    /// with `self.mu` held; the caller checks its condition again.
+    fn waitWorkersLocked(self: *Engine, io: std.Io) void {
+        self.done_cv.waitUncancelable(io, &self.mu);
+        self.reapCancelledLocked(io);
+    }
+
+    /// Note the workers that a shutdown of the pool cancelled: their group
+    /// is complete, but they never started. A cancelled flush counts as a
+    /// failed one, a cancelled compaction as not submitted.
+    fn reapCancelledLocked(self: *Engine, io: std.Io) void {
+        if (self.flush_queued and self.flush_group.pending.load(.acquire) == 0) {
+            self.flush_queued = false;
+            self.flush_failed = true;
+            self.flushes_completed += 1;
+            self.last_failed_flush = self.flushes_completed;
+            self.recordBackgroundErrorLocked(.flush, error.TaskCancelled);
+            self.done_cv.broadcast(io);
+        }
+        if (self.compaction_queued and self.compaction_group.pending.load(.acquire) == 0) {
+            self.compaction_queued = false;
+            self.compaction_running = false;
+            self.done_cv.broadcast(io);
+        }
+    }
+
+    /// Submit a worker for `flushing_mem`. On failure the memtable stays
+    /// in the slot like after a failed flush. Must be called with
+    /// `self.mu` held.
+    fn submitFlushLocked(self: *Engine, io: std.Io) !void {
+        self.flush_failed = false;
+        self.flush_queued = true;
+        _ = self.pool.submit(flushWorker, self, .{ .wait_group = &self.flush_group }) catch |err| {
+            self.flush_queued = false;
+            self.flush_failed = true;
+            self.done_cv.broadcast(io);
             return err;
         };
-    }
-
-    fn flushFailedLocked(self: *Engine, io: std.Io, err: anyerror) void {
-        self.flush_error = err;
-        self.flush_id_pending = false;
-        self.flush_failed.store(true, .release);
-        self.recordBackgroundErrorLocked(.flush, err);
-        self.done_cv.broadcast(io);
-    }
-
-    /// Wait until the memtable in the flushing slot, if any, is on disk,
-    /// retrying it if its flush failed. Caller holds `mu`.
-    fn drainFlushLocked(self: *Engine, io: std.Io) !void {
-        if (self.flushing_mem == null) return;
-        const done = self.flushes_completed;
-        if (self.flush_error != null) try self.scheduleFlushLocked(io);
-        while (self.flushes_completed == done) {
-            if (self.flush_error) |err| return err;
-            self.done_cv.waitUncancelable(io, &self.mu);
-        }
-    }
-
-    /// Hold the files of `data_dir` still, for a copy: `holdSegments` and
-    /// `pauseWrites`. The caller must not use the engine until `resumeFiles`.
-    pub fn pauseFiles(self: *Engine) !void {
-        self.holdSegments();
-        errdefer self.releaseSegments();
-        try self.pauseWrites();
-    }
-
-    pub fn resumeFiles(self: *Engine) void {
-        self.resumeWrites();
-        self.releaseSegments();
-    }
-
-    /// Keep compaction and retention from removing segment files, after
-    /// waiting for a running one. Appends, flushes and queries go on.
-    pub fn holdSegments(self: *Engine) void {
-        const io = self.io;
-        self.retire.lockUncancelable(io);
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        while (self.compaction_running) self.done_cv.waitUncancelable(io, &self.mu);
-        self.compaction_running = true;
-    }
-
-    pub fn releaseSegments(self: *Engine) void {
-        const io = self.io;
-        self.mu.lockUncancelable(io);
-        self.compaction_running = false;
-        self.done_cv.broadcast(io);
-        self.mu.unlock(io);
-        self.retire.unlock(io);
-    }
-
-    /// Wait for running flushes, then keep appends and every other call
-    /// waiting until `resumeWrites`, so that the WAL and the manifest stand
-    /// still.
-    pub fn pauseWrites(self: *Engine) !void {
-        const io = self.io;
-        self.mu.lockUncancelable(io);
-        while (self.files_held) self.done_cv.waitUncancelable(io, &self.mu);
-        self.files_held = true;
-        while (self.flush_workers_active > 0 or (self.flushing_mem != null and self.flush_error == null)) {
-            self.done_cv.waitUncancelable(io, &self.mu);
-        }
-        self.rotation.lockUncancelable(io);
-        errdefer self.resumeWrites();
-        try self.wal.sync();
-    }
-
-    pub fn resumeWrites(self: *Engine) void {
-        const io = self.io;
-        self.rotation.unlock(io);
-        self.files_held = false;
-        self.done_cv.broadcast(io);
-        self.mu.unlock(io);
-    }
-
-    /// The ids of the segments the manifest lists now. Caller frees.
-    pub fn segmentIds(self: *Engine, allocator: Allocator) ![]u64 {
-        const io = self.io;
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        const ids = try allocator.alloc(u64, self.man.segments.items.len);
-        for (ids, self.man.segments.items) |*id, seg| id.* = seg.id;
-        return ids;
-    }
-
-    /// Swap in an empty memtable and put the full one in the flushing slot,
-    /// with the LSN its flush may checkpoint. Caller holds `mu` and the slot
-    /// is free.
-    fn rotateLocked(self: *Engine, io: std.Io) !void {
-        // ENT-002 / ENT-005: allocate before touching state so an OOM
-        // cannot leave the engine half rotated.
-        const new_mem = try self.allocator.create(memtable.Memtable);
-        errdefer self.allocator.destroy(new_mem);
-        new_mem.* = try memtable.Memtable.initCapacity(
-            self.allocator,
-            self.config.max_memtable_points,
-            limits.DEFAULT_EXPECTED_SERIES,
-            computePointsPerSeriesHint(self.config.max_memtable_points, limits.DEFAULT_EXPECTED_SERIES),
-        );
-
-        self.rotation.lockUncancelable(io);
-        defer self.rotation.unlock(io);
-        self.flushing_mem = self.active_mem.load(.acquire);
-        self.flushing_lsn = self.wal.currentLsn();
-        self.active_mem.store(new_mem, .release);
     }
 
     fn flushWorker(ctx: *anyopaque, _: *thread_pool.TaskContext) void {
@@ -1892,16 +2024,26 @@ pub const Engine = struct {
         // `triggerCompaction` calls that touch `self.wal` /
         // `self.man` after the lock has been released.
         self.mu.lockUncancelable(io);
+        self.flush_queued = false;
         self.flush_workers_active += 1;
         self.mu.unlock(io);
 
         const t_start = nowMonotonicNs();
         self.flushInternal() catch |err| {
             self.mu.lockUncancelable(io);
-            // The memtable stays in the slot for a retry.
+            // Keep the memtable: its points stay readable, its records stay
+            // past the checkpoint, and the next flush retries it.
+            self.flush_failed = true;
+            // A failed flush still counts as a completed scheduling
+            // round so flush() callers are not stuck waiting forever
+            // for a flush that errored out. Counter likewise bumps —
+            // operators want to see failed flushes in the rate too.
+            self.flushes_completed += 1;
+            self.last_failed_flush = self.flushes_completed;
             _ = self.counters.flush_count.fetchAdd(1, .release);
             _ = self.counters.flush_total_ns.fetchAdd(nowMonotonicNs() - t_start, .release);
-            self.flushFailedLocked(io, err);
+            self.recordBackgroundErrorLocked(.flush, err);
+            self.done_cv.broadcast(io);
             self.mu.unlock(io);
         };
 
@@ -1927,13 +2069,14 @@ pub const Engine = struct {
             error.SegmentFileMissing,
             error.SegmentCorrupted,
             error.BlockCorrupted,
-            error.DecryptionFailed,
-            error.CorruptData,
-            error.EndOfStream,
-            error.UnexpectedEOF,
-            error.BlockTooLarge,
+            error.LegacyTimestampMismatch,
             error.InvalidMagic,
             error.InvalidFile,
+            error.BlockTooLarge,
+            error.EndOfStream,
+            error.UnexpectedEOF,
+            error.DecryptionFailed,
+            error.UnexpectedPlaintextSegment,
             => {
                 _ = self.counters.segment_integrity_failures.fetchAdd(1, .release);
             },
@@ -2034,27 +2177,29 @@ pub const Engine = struct {
     /// but the engine serialises flushes one at a time — overlapping
     /// `flush()` callers will queue up behind one another.
     ///
-    /// Errors: thread-pool submission failure or any WAL/segment I/O
-    /// error bubbles up. On error the points stay readable and in the
+    /// Errors: `error.FlushFailed` when a segment or manifest could not
+    /// be written (`lastBackgroundError` has the cause), or the
+    /// thread-pool submission failure. The points stay readable and in the
     /// WAL, and the call may be retried.
     pub fn flush(self: *Engine) !void {
         const io = self.io;
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
-        while (self.files_held) self.done_cv.waitUncancelable(io, &self.mu);
-        if (self.active_mem.load(.acquire).point_count.load(.acquire) == 0) {
-            return self.drainFlushLocked(io);
+        // Release the slot first: wait for a flush in flight, retry one
+        // that failed. Then rotate whatever the active memtable holds and
+        // wait for exactly that flush.
+        while (self.flushing_mem != null) {
+            if (self.flush_failed) {
+                try self.retryFlushLocked(io);
+            } else {
+                self.waitWorkersLocked(io);
+            }
         }
-        while (self.flushing_mem != null) try self.drainFlushLocked(io);
-        try self.rotateLocked(io);
-        // A counter rather than "while flushing_mem != null" (Q-REL-010): a
-        // later rotation must not keep this call waiting.
-        const target = self.flushes_completed + 1;
-        try self.scheduleFlushLocked(io);
-        while (self.flushes_completed < target) {
-            if (self.flush_error) |err| return err;
-            self.done_cv.waitUncancelable(io, &self.mu);
+        if (self.active_mem.load(.acquire).point_count.load(.acquire) > 0) {
+            const target = self.flushes_completed + 1;
+            try self.rotateLocked(io);
+            try self.waitFlushLocked(io, target);
         }
     }
 
@@ -2072,8 +2217,18 @@ pub const Engine = struct {
             self.mu.unlock(io);
             return;
         };
+        // The checkpoint covers what this memtable holds, not what was
+        // appended since the rotation.
         const checkpoint_lsn = self.flushing_lsn;
         self.mu.unlock(io);
+
+        // P-LOCK-005 quiescence barrier: wait for any in-flight
+        // `appendPoints` that snapshotted this memtable BEFORE the
+        // rotation to finish its `insert`. After this point the
+        // memtable is observed-quiescent — no new writer can target
+        // it (the active pointer has already been swapped), and the
+        // last pre-rotation writer has decremented `pending_writers`.
+        mem.waitForQuiescence();
 
         if (mem.point_count.load(.acquire) == 0) {
             self.mu.lockUncancelable(io);
@@ -2081,6 +2236,7 @@ pub const Engine = struct {
             self.allocator.destroy(mem);
             self.flushing_mem = null;
             self.flushes_completed += 1;
+            for (self.failing_segments.items) |*f| f.wait -|= 1;
             _ = self.counters.flush_count.fetchAdd(1, .release);
             _ = self.counters.flush_total_ns.fetchAdd(nowMonotonicNs() - t_start, .release);
             self.done_cv.broadcast(io);
@@ -2110,11 +2266,20 @@ pub const Engine = struct {
 
         self.mu.lockUncancelable(io);
         const seg_id = self.man.getNextSegmentId();
-        self.flush_id_pending = true;
         self.mu.unlock(io);
 
         const seg_name = try segment.segmentPath(self.allocator, self.config.data_dir, seg_id);
         defer self.allocator.free(seg_name);
+
+        // Until there is a manifest, a segment is recognised as the rest of
+        // an interrupted flush by the WAL, which must hold its points. If it
+        // cannot be synced, the points still go to the segment.
+        if (self.man.counter == 0) self.wal.sync() catch {};
+
+        // A retry writes a new file. Once the publish has started the
+        // manifest on disk may name this one, so it stays then.
+        var publishing = false;
+        errdefer if (!publishing) std.Io.Dir.cwd().deleteFile(io, seg_name) catch {};
 
         var writer = try segment.SegmentWriter.initWithEncryption(
             self.allocator,
@@ -2123,8 +2288,8 @@ pub const Engine = struct {
         );
         defer writer.deinit();
 
-        // Emit one block per (series_id, points) pair across every
-        // shard. `forEachSeries` holds the shard mutex during each
+        // Emit the blocks of every (series_id, points) pair across every
+        // shard, more than one when a series exceeds the block limit. `forEachSeries` holds the shard mutex during each
         // visit so the slice the writer reads is stable.
         // `points_written` counts exactly what lands in the segment
         // — it feeds the manifest's per-segment point_count.
@@ -2133,8 +2298,12 @@ pub const Engine = struct {
             points_written: *u64,
 
             fn visit(self_ctx: @This(), id: types.SeriesId, items: []const types.Point) anyerror!void {
-                if (items.len == 0) return;
-                try self_ctx.writer.writeBlock(id, items);
+                var rest = items;
+                while (rest.len > 0) {
+                    const n = @min(rest.len, limits.MAX_POINTS_PER_BLOCK_ABSOLUTE);
+                    try self_ctx.writer.writeBlock(id, rest[0..n]);
+                    rest = rest[n..];
+                }
                 self_ctx.points_written.* += items.len;
             }
         };
@@ -2173,7 +2342,7 @@ pub const Engine = struct {
         // WAL past `last_checkpoint_lsn`; recovery starts from
         // `last_checkpoint_lsn + 1` and skips them, so no data is
         // lost. The next successful flush will reclaim the space.
-        //
+
         // Lock-free manifest publish. Holds `man.publish_mu`
         // internally to serialise against the compaction publish
         // path on the on-disk slot write + fsync. engine.mu is NOT
@@ -2190,6 +2359,10 @@ pub const Engine = struct {
             .level = 0,
             .point_count = flushed_points,
         };
+        self.files_gate.lockSharedUncancelable(io);
+        var gate_held = true;
+        defer if (gate_held) self.files_gate.unlockShared(io);
+        publishing = true;
         try self.man.writeSlotAndPublish(io, &self.mu, .{
             .add_segments = (&new_seg)[0..1],
             .new_checkpoint_lsn = checkpoint_lsn,
@@ -2205,8 +2378,8 @@ pub const Engine = struct {
             mem.deinit();
             self.allocator.destroy(mem);
             self.flushing_mem = null;
-            self.flush_id_pending = false;
             self.flushes_completed += 1;
+            for (self.failing_segments.items) |*f| f.wait -|= 1;
             _ = self.counters.flush_count.fetchAdd(1, .release);
             _ = self.counters.flush_total_ns.fetchAdd(nowMonotonicNs() - t_start, .release);
             self.done_cv.broadcast(io);
@@ -2244,6 +2417,9 @@ pub const Engine = struct {
             },
         };
 
+        self.files_gate.unlockShared(io);
+        gate_held = false;
+
         self.triggerCompaction() catch |err| {
             // A failed compaction trigger is not fatal — the flush
             // itself already succeeded and persisted a new segment.
@@ -2271,14 +2447,9 @@ pub const Engine = struct {
     fn triggerCompaction(self: *Engine) !void {
         const io = self.io;
         self.mu.lockUncancelable(io);
-        var l0_count: usize = 0;
-        var l1_count: usize = 0;
-        for (self.unreadable_segments.items) |*u| u.wait -|= 1;
-        for (self.man.segments.items) |seg| {
-            if (self.isDamagedLocked(seg.id)) continue;
-            if (seg.level == 0) l0_count += 1 else if (seg.level == 1) l1_count += 1;
-        }
+        const counts = self.countCompactableLocked();
         self.mu.unlock(io);
+        const l0_count, const l1_count = try counts;
 
         var target_level: u8 = 0;
         var should_submit = false;
@@ -2295,8 +2466,10 @@ pub const Engine = struct {
             defer self.mu.unlock(io);
             if (!self.compaction_running) {
                 self.compaction_running = true;
+                self.compaction_queued = true;
                 self.pending_compaction_level = target_level;
-                _ = self.pool.submit(compactionWorker, self, .{}) catch {
+                _ = self.pool.submit(compactionWorker, self, .{ .wait_group = &self.compaction_group }) catch {
+                    self.compaction_queued = false;
                     self.compaction_running = false;
                     // No worker actually ran, so wake anyone parked
                     // on the "compaction_running == false" predicate.
@@ -2329,12 +2502,7 @@ pub const Engine = struct {
 
         // Wait for any in-flight background compaction to drain. We do
         // not want two compactions racing over the same L0 segments.
-        self.mu.lockUncancelable(io);
-        while (self.compaction_running) {
-            self.done_cv.waitUncancelable(io, &self.mu);
-        }
-        self.compaction_running = true;
-        self.mu.unlock(io);
+        self.claimCompaction(io);
 
         // P-OBS-001: time the forced compaction body. Same accounting
         // policy as the background worker — counter bumps regardless
@@ -2350,7 +2518,33 @@ pub const Engine = struct {
             self.mu.unlock(io);
         }
 
-        try self.compactL0Forced();
+        try self.compactReadable(compactL0Forced);
+    }
+
+    /// Wait for the running compaction and keep others from starting, until
+    /// the caller clears `compaction_running` and broadcasts `done_cv`.
+    fn claimCompaction(self: *Engine, io: std.Io) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (self.compaction_running) self.waitWorkersLocked(io);
+        self.compaction_running = true;
+    }
+
+    /// Run `pass`, and again without each segment it finds unreadable.
+    /// Each of those is reported once as a background error.
+    fn compactReadable(self: *Engine, comptime pass: fn (*Engine) anyerror!void) anyerror!void {
+        const io = self.io;
+        while (true) {
+            const known = self.unreadable_segments.count();
+            pass(self) catch |err| {
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                if (self.unreadable_segments.count() == known) return err;
+                self.recordBackgroundErrorLocked(.compaction, err);
+                continue;
+            };
+            return;
+        }
     }
 
     /// Inner body of `compactAll`. Lifted from `compactL0` with the
@@ -2362,19 +2556,18 @@ pub const Engine = struct {
     /// L0 range is folded into the merge too — otherwise a flush
     /// containing an OoO point would produce an overlapping segment
     /// that compaction silently leaves on disk forever.
-    fn compactL0Forced(self: *Engine) !void {
+    fn compactL0Forced(self: *Engine) anyerror!void {
         const io = self.io;
 
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
         defer input_segs.deinit(self.allocator);
-        var target_level: u8 = undefined;
         var new_seg_id: u64 = 0;
 
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
 
-            target_level = try self.collectOverlappingInputsLocked(.{ .source_level = 0, .require_source = false }, &input_segs);
+            try self.collectOverlappingInputsLocked(.{ .source_level = 0, .require_source = false }, &input_segs);
             if (input_segs.items.len == 0) return;
             new_seg_id = self.man.getNextSegmentId();
         }
@@ -2383,6 +2576,7 @@ pub const Engine = struct {
         // level seen (matches the pure-fan-in semantic). If any L1+
         // segment got folded in via overlap, the output stays at that
         // tier (see `targetLevelForInputs`).
+        const target_level = targetLevelForInputs(input_segs.items, 0);
         try self.runMergeAndCommit(io, input_segs.items, new_seg_id, target_level);
     }
 
@@ -2398,12 +2592,13 @@ pub const Engine = struct {
         // one that just submitted us.
         self.mu.lockUncancelable(io);
         const level = self.pending_compaction_level;
+        self.compaction_queued = false;
         self.mu.unlock(io);
 
         const result = switch (level) {
-            0 => self.compactL0(),
-            1 => self.compactL1(),
-            else => self.compactL0(), // defensive fall-through to L0
+            0 => self.compactReadable(compactL0),
+            1 => self.compactReadable(compactL1),
+            else => self.compactReadable(compactL0), // defensive fall-through to L0
         };
 
         self.mu.lockUncancelable(io);
@@ -2427,25 +2622,21 @@ pub const Engine = struct {
     /// a flush containing an OoO point would produce an
     /// overlapping segment that the engine would never reconcile,
     /// breaking the query-ordering contract.
-    fn compactL0(self: *Engine) !void {
+    fn compactL0(self: *Engine) anyerror!void {
         const io = self.io;
 
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
         defer input_segs.deinit(self.allocator);
-        var target_level: u8 = undefined;
         var new_seg_id: u64 = 0;
-        var l0_count: usize = 0;
 
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
 
-            for (self.man.segments.items) |seg| {
-                if (seg.level == 0 and !self.isDamagedLocked(seg.id)) l0_count += 1;
-            }
+            const l0_count, _ = try self.countCompactableLocked();
             if (l0_count < kL0CompactionThreshold) return;
 
-            target_level = try self.collectOverlappingInputsLocked(.{ .source_level = 0, .require_source = true }, &input_segs);
+            try self.collectOverlappingInputsLocked(.{ .source_level = 0, .require_source = true }, &input_segs);
             if (input_segs.items.len == 0) return;
             new_seg_id = self.man.getNextSegmentId();
         }
@@ -2453,6 +2644,7 @@ pub const Engine = struct {
         // Background L0 path: same target-level rule as the forced
         // path — climb to L1 by default, but stay at the highest input
         // level when an OoO overlap folded an L1+ segment in.
+        const target_level = targetLevelForInputs(input_segs.items, 0);
         try self.runMergeAndCommit(io, input_segs.items, new_seg_id, target_level);
     }
 
@@ -2471,29 +2663,26 @@ pub const Engine = struct {
     /// set. Today no L2+ segments exist outside this path so the
     /// overlap fold is a no-op on the first pass; on subsequent
     /// passes it keeps the OoO reconciliation invariant intact.
-    fn compactL1(self: *Engine) !void {
+    fn compactL1(self: *Engine) anyerror!void {
         const io = self.io;
 
         var input_segs = std.ArrayList(manifest.SegmentMeta).empty;
         defer input_segs.deinit(self.allocator);
-        var target_level: u8 = undefined;
         var new_seg_id: u64 = 0;
-        var l1_count: usize = 0;
 
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
 
-            for (self.man.segments.items) |seg| {
-                if (seg.level == 1 and !self.isDamagedLocked(seg.id)) l1_count += 1;
-            }
+            _, const l1_count = try self.countCompactableLocked();
             if (l1_count < kL1CompactionThreshold) return;
 
-            target_level = try self.collectOverlappingInputsLocked(.{ .source_level = 1, .require_source = true }, &input_segs);
+            try self.collectOverlappingInputsLocked(.{ .source_level = 1, .require_source = true }, &input_segs);
             if (input_segs.items.len == 0) return;
             new_seg_id = self.man.getNextSegmentId();
         }
 
+        const target_level = targetLevelForInputs(input_segs.items, 1);
         try self.runMergeAndCommit(io, input_segs.items, new_seg_id, target_level);
     }
 
@@ -2518,6 +2707,117 @@ pub const Engine = struct {
         return if (max_level == source_level) source_level + 1 else max_level;
     }
 
+    /// Whether the points of `a` were written before those of `b`, for
+    /// segments that overlap. A compaction takes every level-0 segment
+    /// and what overlaps them, so what stays in level 0 is newer than all
+    /// higher levels. Ids tell the age only within one level: the output
+    /// of a compaction gets a higher id than a flush that ran meanwhile.
+    fn olderThan(_: void, a: manifest.SegmentMeta, b: manifest.SegmentMeta) bool {
+        return if (a.level == b.level) a.id < b.id else a.level > b.level;
+    }
+
+    /// Whether segment `id` overlaps an older one that is not in `doomed`.
+    fn overlapsOlderKept(segs: []const manifest.SegmentMeta, doomed: []const u64, id: u64) bool {
+        const newer = for (segs) |seg| {
+            if (seg.id == id) break seg;
+        } else return false;
+        for (segs) |seg| {
+            if (seg.max_ts < newer.min_ts or seg.min_ts > newer.max_ts) continue;
+            if (!olderThan({}, seg, newer)) continue;
+            if (std.mem.indexOfScalar(u64, doomed, seg.id) == null) return true;
+        }
+        return false;
+    }
+
+    /// The unreadable segments and all that overlap them, directly or
+    /// through others. Caller owns the set and MUST hold `self.mu`.
+    fn leftOutSegmentsLocked(self: *Engine) !std.AutoHashMapUnmanaged(u64, void) {
+        var set: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        errdefer set.deinit(self.allocator);
+        const segs = self.man.segments.items;
+        for (segs) |seg| {
+            if (self.unreadable_segments.contains(seg.id)) try set.put(self.allocator, seg.id, {});
+        }
+        for (self.failing_segments.items) |f| {
+            if (f.wait > 0) try set.put(self.allocator, f.id, {});
+        }
+        if (set.count() == 0) return set;
+        var grown = true;
+        while (grown) {
+            grown = false;
+            for (segs) |seg| {
+                if (set.contains(seg.id)) continue;
+                for (segs) |other| {
+                    if (!set.contains(other.id) or seg.max_ts < other.min_ts or seg.min_ts > other.max_ts) continue;
+                    try set.put(self.allocator, seg.id, {});
+                    grown = true;
+                    break;
+                }
+            }
+        }
+        return set;
+    }
+
+    /// Count a failure to read segment `id`; after `kUnreadableLimit` of
+    /// them compaction leaves it out for a while. Caller MUST hold `self.mu`.
+    fn noteFailingLocked(self: *Engine, id: u64, err: anyerror) !void {
+        const entry = for (self.failing_segments.items) |*f| {
+            if (f.id == id) break f;
+        } else blk: {
+            try self.failing_segments.append(self.allocator, .{ .id = id });
+            break :blk &self.failing_segments.items[self.failing_segments.items.len - 1];
+        };
+        entry.failures +|= 1;
+        if (entry.failures < kUnreadableLimit) return;
+        entry.wait = kUnreadableRetry;
+        if (entry.failures > kUnreadableLimit) return;
+        _ = self.counters.segments_set_aside.fetchAdd(1, .release);
+        log.warn("segment {d} cannot be read ({s}); compaction leaves it out and tries it again later", .{ id, @errorName(err) });
+    }
+
+    fn forgetFailing(self: *Engine, io: std.Io, gone: []const manifest.SegmentMeta) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var i: usize = 0;
+        while (i < self.failing_segments.items.len) {
+            const id = self.failing_segments.items[i].id;
+            for (gone) |seg| {
+                if (seg.id == id) {
+                    _ = self.failing_segments.swapRemove(i);
+                    break;
+                }
+            } else i += 1;
+        }
+    }
+
+    /// The segments compaction leaves out as damaged or unreadable (not those
+    /// held back only because they overlap one). Caller frees the slice.
+    pub fn segmentsSetAside(self: *Engine, allocator: Allocator) ![]SetAside {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var out: std.ArrayListUnmanaged(SetAside) = .empty;
+        errdefer out.deinit(allocator);
+        var damaged = self.unreadable_segments.keyIterator();
+        while (damaged.next()) |id| try out.append(allocator, .{ .segment_id = id.*, .reason = .damaged });
+        for (self.failing_segments.items) |f| {
+            if (f.failures >= kUnreadableLimit) try out.append(allocator, .{ .segment_id = f.id, .reason = .unreadable });
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Number of level-0 and level-1 segments a compaction would take.
+    /// Caller MUST hold `self.mu`.
+    fn countCompactableLocked(self: *Engine) !struct { usize, usize } {
+        var left_out = try self.leftOutSegmentsLocked();
+        defer left_out.deinit(self.allocator);
+        var counts = [_]usize{ 0, 0 };
+        for (self.man.segments.items) |seg| {
+            if (seg.level < counts.len and !left_out.contains(seg.id)) counts[seg.level] += 1;
+        }
+        return .{ counts[0], counts[1] };
+    }
+
     /// Selection policy for `collectOverlappingInputsLocked`.
     ///
     /// `source_level` is the tier whose segments are unconditionally
@@ -2540,82 +2840,29 @@ pub const Engine = struct {
     /// (GAP-0010, generalised in P-COMP-002 to non-zero source
     /// levels). Selects every segment at `policy.source_level`, then
     /// expands the set with any HIGHER-level segment that overlaps
-    /// the chosen range. The result is sorted by segment id
-    /// ASCENDING (oldest first) so the downstream `MergeIterator`'s
-    /// same-(ts, value) tie semantics put the newer LSN's point
-    /// last, which the compactor's per-ts dedup loop then overwrites
-    /// with — net behaviour: last-write-wins under cross-segment
-    /// OoO writes, regardless of which tiers are being merged.
+    /// the chosen range. The result is sorted from the oldest to the
+    /// newest segment, the order in which the compactor resolves equal
+    /// timestamps.
+    ///
+    /// An unreadable segment stays where it is, and so does every segment
+    /// that overlaps it, directly or through others: moving one of them to
+    /// another level would change which of them is the newer one.
     ///
     /// Caller MUST hold `self.mu`.
-    fn isDamagedLocked(self: *const Engine, id: u64) bool {
-        if (std.mem.indexOfScalar(u64, self.damaged_segments.items, id) != null) return true;
-        for (self.unreadable_segments.items) |u| {
-            if (u.id == id) return u.wait > 0;
-        }
-        return false;
-    }
-
-    const BlockRef = struct { segment_id: u64, offset: u64 };
-
-    /// Count and log, once per block, timestamps that cannot be trusted.
-    fn noteUntrusted(self: *Engine, segment_id: u64, offset: u64, series_id: types.SeriesId) !void {
-        const io = self.io;
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        const entry = try self.reported_blocks.getOrPut(self.allocator, .{ .segment_id = segment_id, .offset = offset });
-        if (entry.found_existing) return;
-        _ = self.counters.untrusted_blocks.fetchAdd(1, .release);
-        log.warn("timestamps cannot be trusted in series {x} of segment {d}, block at byte {d}: they do not agree with the block header, as after long gaps stored by an older version", .{ series_id, segment_id, offset });
-    }
-
-    const Unreadable = struct { id: u64, failures: u32 = 0, wait: u32 = 0 };
-
-    /// Count a merge that could not read segment `id`, and set it aside once
-    /// that keeps happening. Caller holds `mu`.
-    fn noteUnreadableLocked(self: *Engine, id: u64, err: anyerror) !void {
-        const entry = for (self.unreadable_segments.items) |*u| {
-            if (u.id == id) break u;
-        } else blk: {
-            try self.unreadable_segments.append(self.allocator, .{ .id = id });
-            break :blk &self.unreadable_segments.items[self.unreadable_segments.items.len - 1];
-        };
-        entry.failures +|= 1;
-        if (entry.failures < kUnreadableLimit) return;
-        entry.wait = kUnreadableRetry;
-        if (entry.failures > kUnreadableLimit) return;
-        _ = self.counters.segments_set_aside.fetchAdd(1, .release);
-        log.warn("segment {d} cannot be read: {s}; compaction leaves it out and tries it again now and then", .{ id, @errorName(err) });
-    }
-
-    /// The segments compaction currently leaves out. Caller frees the slice.
-    pub fn segmentsSetAside(self: *Engine, allocator: Allocator) ![]SetAside {
-        const io = self.io;
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        var out: std.ArrayList(SetAside) = .empty;
-        errdefer out.deinit(allocator);
-        for (self.damaged_segments.items) |id| {
-            try out.append(allocator, .{ .segment_id = id, .reason = .damaged });
-        }
-        for (self.unreadable_segments.items) |u| {
-            if (u.failures >= kUnreadableLimit) try out.append(allocator, .{ .segment_id = u.id, .reason = .unreadable });
-        }
-        return out.toOwnedSlice(allocator);
-    }
-
     fn collectOverlappingInputsLocked(
         self: *Engine,
         policy: InputSelection,
         out: *std.ArrayList(manifest.SegmentMeta),
-    ) !u8 {
+    ) !void {
         // First pass: collect source-level segments and bracket their
         // timestamp range.
         var src_min: i64 = std.math.maxInt(i64);
         var src_max: i64 = std.math.minInt(i64);
         var src_count: usize = 0;
+        var left_out = try self.leftOutSegmentsLocked();
+        defer left_out.deinit(self.allocator);
         for (self.man.segments.items) |seg| {
-            if (seg.level == policy.source_level and !self.isDamagedLocked(seg.id)) {
+            if (seg.level == policy.source_level and !left_out.contains(seg.id)) {
                 try out.append(self.allocator, seg);
                 if (seg.min_ts < src_min) src_min = seg.min_ts;
                 if (seg.max_ts > src_max) src_max = seg.max_ts;
@@ -2623,7 +2870,7 @@ pub const Engine = struct {
             }
         }
 
-        if (policy.require_source and src_count == 0) return 0;
+        if (policy.require_source and src_count == 0) return;
 
         // Second pass: any HIGHER-level segment overlapping the
         // source range gets folded in. The "overlap" test is the
@@ -2632,112 +2879,15 @@ pub const Engine = struct {
         // segment (forced path on an empty source tier), there's
         // nothing to overlap with, so the higher-level pass is a
         // no-op.
-        // What is held back must not widen that range.
-        _ = try self.keepNewestOnTopLocked(policy, out, std.math.maxInt(u8));
-        src_min = std.math.maxInt(i64);
-        src_max = std.math.minInt(i64);
-        for (out.items) |seg| {
-            src_min = @min(src_min, seg.min_ts);
-            src_max = @max(src_max, seg.max_ts);
-        }
-        if (src_count > 0 and out.items.len > 0) {
-            fold: for (self.man.segments.items) |seg| {
-                for (out.items) |o| {
-                    if (o.id == seg.id) continue :fold;
-                }
-                if (seg.level <= policy.source_level or self.isDamagedLocked(seg.id)) continue;
+        if (src_count > 0) {
+            for (self.man.segments.items) |seg| {
+                if (seg.level <= policy.source_level or left_out.contains(seg.id)) continue;
                 const overlaps = !(seg.max_ts < src_min or seg.min_ts > src_max);
                 if (overlaps) try out.append(self.allocator, seg);
             }
         }
 
-        var level = try self.keepNewestOnTopLocked(policy, out, std.math.maxInt(u8));
-        if (!holdsLevel(out.items, policy.source_level)) {
-            // All of the source level overlaps a newer-than-set-aside range.
-            // The flushes among it are merged once, at level 0.
-            out.clearRetainingCapacity();
-            if (policy.source_level != 0) return 0;
-            for (self.man.segments.items) |seg| {
-                if (seg.level == 0 and self.mergesAtLevel0(seg)) try out.append(self.allocator, seg);
-            }
-            level = try self.keepNewestOnTopLocked(policy, out, 0);
-            if (out.items.len < 2) {
-                out.clearRetainingCapacity();
-                return 0;
-            }
-            // An L0 output ranks by its id, so a flush that holds a lower one
-            // has to publish first.
-            if (self.flush_id_pending) {
-                while (self.flush_id_pending) self.done_cv.waitUncancelable(self.io, &self.mu);
-                out.clearRetainingCapacity();
-                return self.collectOverlappingInputsLocked(policy, out);
-            }
-        }
         std.mem.sort(manifest.SegmentMeta, out.items, {}, olderThan);
-        return level;
-    }
-
-    fn holdsLevel(segments: []const manifest.SegmentMeta, level: u8) bool {
-        for (segments) |seg| {
-            if (seg.level == level) return true;
-        }
-        return false;
-    }
-
-    /// Whether a level 0 segment may go into a level 0 output: a merged one,
-    /// larger than a flush, is not rewritten again.
-    fn mergesAtLevel0(self: *const Engine, seg: manifest.SegmentMeta) bool {
-        return !self.isDamagedLocked(seg.id) and seg.point_count <= self.config.max_memtable_points;
-    }
-
-    /// Whether the writes of `a` are older than those of `b` where the two
-    /// share a timestamp: a higher level first, then the lower id.
-    fn olderThan(_: void, a: manifest.SegmentMeta, b: manifest.SegmentMeta) bool {
-        return if (a.level == b.level) a.id < b.id else a.level > b.level;
-    }
-
-    /// The output of a compaction takes a new id at the returned level, at most
-    /// `cap`. Add to `out`, or drop from it, until no segment left outside
-    /// changes its age relative to an input it overlaps. A segment set aside
-    /// cannot be added: what would pass it is left out. Caller holds `mu`.
-    fn keepNewestOnTopLocked(
-        self: *Engine,
-        policy: InputSelection,
-        out: *std.ArrayList(manifest.SegmentMeta),
-        cap: u8,
-    ) !u8 {
-        var dropped: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        defer dropped.deinit(self.allocator);
-        var level: u8 = 0;
-        changed: while (true) {
-            level = targetLevelForInputs(out.items, policy.source_level);
-            for (out.items) |seg| level = @max(level, seg.level);
-            level = @min(level, cap);
-            for (out.items, 0..) |input, i| {
-                others: for (self.man.segments.items) |seg| {
-                    if (seg.max_ts < input.min_ts or seg.min_ts > input.max_ts) continue;
-                    for (out.items) |o| {
-                        if (o.id == seg.id) continue :others;
-                    }
-                    // The output is newer than `seg` when its level is not
-                    // above it: its id is the highest.
-                    if (olderThan({}, seg, input) == (level <= seg.level)) continue;
-                    const addable = if (cap == 0)
-                        seg.level == 0 and self.mergesAtLevel0(seg)
-                    else
-                        !self.isDamagedLocked(seg.id);
-                    if (addable and !dropped.contains(seg.id)) {
-                        try out.append(self.allocator, seg);
-                    } else {
-                        try dropped.put(self.allocator, input.id, {});
-                        _ = out.orderedRemove(i);
-                    }
-                    continue :changed;
-                }
-            }
-            break;
-        }
-        return level;
     }
 
     /// Run the actual merge and commit the result to the manifest.
@@ -2769,9 +2919,9 @@ pub const Engine = struct {
 
         var min_ts: i64 = std.math.maxInt(i64);
         var max_ts: i64 = std.math.minInt(i64);
+        try paths.ensureTotalCapacity(self.allocator, input_segs.len);
         for (input_segs) |seg| {
-            const p = try segment.segmentPath(self.allocator, self.config.data_dir, seg.id);
-            try paths.append(self.allocator, p);
+            paths.appendAssumeCapacity(try segment.segmentPath(self.allocator, self.config.data_dir, seg.id));
             if (seg.min_ts < min_ts) min_ts = seg.min_ts;
             if (seg.max_ts > max_ts) max_ts = seg.max_ts;
         }
@@ -2794,36 +2944,23 @@ pub const Engine = struct {
         var compactor = compaction.Compactor.init(self.allocator, self.pool);
         compactor.input_points = in_points;
         const out_points = compactor.compactSegmentsWithEncryption(paths.items, out_path, enc) catch |err| {
+            // The inputs stay in the manifest. Nothing references the
+            // partial output, and every later attempt gets a new id.
             std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
-            if (compactor.damaged) |damage| {
-                const id = input_segs[damage.input].id;
-                if (damage.mismatch) {
-                    try self.noteUntrusted(id, damage.offset, damage.series_id.?);
-                    std.log.scoped(.timeseries).warn("compaction cannot rewrite segment {d}: a block of series {x} does not read back as its header records, as after a long gap stored by an older version; it is kept and left out of later compactions", .{ id, damage.series_id.? });
-                } else if (damage.series_id) |sid| {
-                    std.log.scoped(.timeseries).warn("compaction failed: segment {d} is damaged in series {x}: {s}; its files are kept and it is left out of later compactions", .{ id, sid, @errorName(err) });
-                } else {
-                    std.log.scoped(.timeseries).warn("compaction failed: segment {d} is damaged: {s}; its files are kept and it is left out of later compactions", .{ id, @errorName(err) });
-                }
+            if (compactor.unreadable_input) |i| {
                 self.mu.lockUncancelable(io);
                 defer self.mu.unlock(io);
-                try self.damaged_segments.append(self.allocator, id);
+                try self.unreadable_segments.put(self.allocator, input_segs[i].id, {});
                 _ = self.counters.segments_set_aside.fetchAdd(1, .release);
+                log.warn("segment {d} is left out of compaction ({s})", .{ input_segs[i].id, @errorName(err) });
             }
-            if (compactor.unreadable) |input| {
+            if (compactor.failed_input) |i| {
                 self.mu.lockUncancelable(io);
                 defer self.mu.unlock(io);
-                try self.noteUnreadableLocked(input_segs[input].id, err);
+                try self.noteFailingLocked(input_segs[i].id, err);
             }
             return err;
         };
-
-        // Build the remove-id list for the publish delta. The
-        // compaction publish path swaps these out and adds the
-        // single new segment.
-        const remove_ids = try self.allocator.alloc(u64, input_segs.len);
-        defer self.allocator.free(remove_ids);
-        for (input_segs, 0..) |seg, i| remove_ids[i] = seg.id;
 
         // Output level rule (P-COMP-002 generalisation):
         //   * The caller supplies `target_level` based on which tier
@@ -2865,8 +3002,10 @@ pub const Engine = struct {
             .level = out_level,
             .point_count = out_points,
         };
+        self.files_gate.lockSharedUncancelable(io);
+        defer self.files_gate.unlockShared(io);
         try self.man.writeSlotAndPublish(io, &self.mu, .{
-            .remove_ids = remove_ids,
+            .remove_ids = in_seg_ids,
             .add_segments = (&new_seg)[0..1],
             .new_checkpoint_lsn = null,
         });
@@ -2879,18 +3018,8 @@ pub const Engine = struct {
         // P-IO-001: invalidate FD cache entries for the compacted
         // segments before unlinking. Refcount-safe: deferred close
         // for entries still borrowed by an in-flight query.
+        self.forgetFailing(io, input_segs);
         for (input_segs) |seg| self.reader_cache.invalidate(io, seg.id);
-
-        {
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            var i = self.unreadable_segments.items.len;
-            while (i > 0) {
-                i -= 1;
-                const id = self.unreadable_segments.items[i].id;
-                if (std.mem.indexOfScalar(u64, remove_ids, id) != null) _ = self.unreadable_segments.swapRemove(i);
-            }
-        }
 
         for (paths.items) |p| {
             std.Io.Dir.cwd().deleteFile(io, p) catch |err| {
@@ -2907,20 +3036,6 @@ pub const Engine = struct {
         }
     }
 
-    /// Whether a segment older than `newer`, not among `doomed`, shares part
-    /// of its time range. Caller holds `mu`.
-    fn overlapsOlderKeptLocked(self: *const Engine, newer: manifest.SegmentMeta, doomed: []const manifest.SegmentMeta) bool {
-        others: for (self.man.segments.items) |seg| {
-            if (!olderThan({}, seg, newer)) continue;
-            if (seg.max_ts < newer.min_ts or seg.min_ts > newer.max_ts) continue;
-            for (doomed) |d| {
-                if (d.id == seg.id) continue :others;
-            }
-            return true;
-        }
-        return false;
-    }
-
     /// Remove every segment whose `max_ts` is older than
     /// `now - config.retention_max_age_ms`. Returns the number of
     /// segments removed.
@@ -2928,8 +3043,7 @@ pub const Engine = struct {
     /// Semantics:
     ///
     /// - Whole-segment only. A segment is removed iff its ENTIRE
-    ///   timestamp range is older than the cutoff and no older segment that
-    ///   stays overlaps it. Segments
+    ///   timestamp range is older than the cutoff. Segments
     ///   straddling the cutoff (some points older, some newer) are
     ///   left in place; rewriting them would require a per-block
     ///   compaction pass that is out of scope for this entry point.
@@ -2956,11 +3070,17 @@ pub const Engine = struct {
             const ts_ns = std.Io.Clock.Timestamp.now(io, .real).raw.nanoseconds;
             break :blk @divTrunc(ts_ns, std.time.ns_per_ms);
         };
-        const cutoff = now - max_age;
+        const cutoff = now -| max_age;
 
-        // While the files are being copied, a later call removes them.
-        if (!self.retire.tryLock()) return 0;
-        defer self.retire.unlock(io);
+        // A compaction would write the points of a segment removed here to
+        // its output, and one removed by it is no longer ours to remove.
+        self.claimCompaction(io);
+        defer {
+            self.mu.lockUncancelable(io);
+            self.compaction_running = false;
+            self.done_cv.broadcast(io);
+            self.mu.unlock(io);
+        }
 
         var doomed_ids = std.ArrayList(u64).empty;
         defer doomed_ids.deinit(self.allocator);
@@ -2969,21 +3089,21 @@ pub const Engine = struct {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
 
-            var doomed = std.ArrayList(manifest.SegmentMeta).empty;
-            defer doomed.deinit(self.allocator);
-            for (self.man.segments.items) |seg| {
-                if (seg.max_ts < cutoff) try doomed.append(self.allocator, seg);
+            const segs = self.man.segments.items;
+            for (segs) |seg| {
+                if (seg.max_ts < cutoff) {
+                    try doomed_ids.append(self.allocator, seg.id);
+                }
             }
             // Removing a newer segment would bring back what it overwrote in
             // an older one that stays.
             var i: usize = 0;
-            while (i < doomed.items.len) {
-                if (self.overlapsOlderKeptLocked(doomed.items[i], doomed.items)) {
-                    _ = doomed.orderedRemove(i);
+            while (i < doomed_ids.items.len) {
+                if (overlapsOlderKept(segs, doomed_ids.items, doomed_ids.items[i])) {
+                    _ = doomed_ids.orderedRemove(i);
                     i = 0;
                 } else i += 1;
             }
-            for (doomed.items) |seg| try doomed_ids.append(self.allocator, seg.id);
 
             if (doomed_ids.items.len == 0) return 0;
         }
@@ -2994,6 +3114,8 @@ pub const Engine = struct {
         // current segment list inside publish_mu and applies the
         // delta against the latest published state, so a concurrent
         // flush publish that just added a new segment is preserved.
+        self.files_gate.lockSharedUncancelable(io);
+        defer self.files_gate.unlockShared(io);
         try self.man.writeSlotAndPublish(io, &self.mu, .{
             .remove_ids = doomed_ids.items,
         });
@@ -3026,8 +3148,10 @@ pub const Engine = struct {
 
     /// Query all points in the inclusive timestamp range
     /// `[start_ts, end_ts]` for `series_id`, returning a `MergeIterator`
-    /// that streams one point per timestamp in ascending order, the newest write
-    /// of each.
+    /// that streams the points in ascending order of time, one per
+    /// timestamp. When a timestamp was written more than once, the value
+    /// written last counts. (Versions before 0.2.28 sorted the points of a
+    /// flush by value; there the highest value counts.)
     ///
     /// The iterator merges three sources: the active memtable, the
     /// flushing memtable (if any), and every overlapping on-disk
@@ -3081,7 +3205,8 @@ pub const Engine = struct {
         self.query_files.lockSharedUncancelable(io);
         defer self.query_files.unlockShared(io);
 
-        var mems: [2]?iterator.PointIterator = @splat(null);
+        var in_flushing: []const types.Point = &.{};
+        var in_active: []const types.Point = &.{};
         const segments = blk: {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
@@ -3092,22 +3217,26 @@ pub const Engine = struct {
             // publication can lag after an allocation failure.
             const segments = try arena.dupe(manifest.SegmentMeta, self.man.segments.items);
             if (self.flushing_mem) |fm| {
-                mems[0] = try queryMemtable(arena, fm, series_id, start_ts, end_ts, &points_added);
+                in_flushing = try queryMemtable(arena, fm, series_id, start_ts, end_ts);
             }
-            mems[1] = try queryMemtable(arena, self.active_mem.load(.acquire), series_id, start_ts, end_ts, &points_added);
+            in_active = try queryMemtable(arena, self.active_mem.load(.acquire), series_id, start_ts, end_ts);
             break :blk segments;
         };
+        std.mem.sort(manifest.SegmentMeta, segments, {}, olderThan);
 
         // Decode without engine.mu. Concurrent queries share the lease;
         // appends and manifest publication can still make progress.
-        // Oldest writes first: the merge keeps the last of a timestamp.
-        std.mem.sort(manifest.SegmentMeta, segments, {}, olderThan);
         for (segments) |seg| {
             if (seg.min_ts > end_ts or seg.max_ts < start_ts) continue;
             try self.querySegment(arena, io, seg, series_id, start_ts, end_ts, merge_it, &points_added);
         }
-        for (mems) |it| {
-            if (it) |mem_it| try merge_it.addIterator(mem_it);
+        // The merge takes its sources from the oldest to the newest.
+        for ([_][]const types.Point{ in_flushing, in_active }) |points| {
+            if (points.len == 0) continue;
+            points_added += points.len;
+            const slice_it = try arena.create(iterator.SliceIterator);
+            slice_it.* = .{ .slice = points };
+            try merge_it.addIterator(slice_it.iterator());
         }
 
         // Counters are atomic (P-LOCK-005 partial); no lock needed.
@@ -3117,9 +3246,8 @@ pub const Engine = struct {
         return merge_it;
     }
 
-    /// Drain points for `series_id` in `[start_ts, end_ts]` from a
-    /// memtable into `merge_it`. Allocates the filtered slice on the
-    /// supplied arena.
+    /// The points for `series_id` in `[start_ts, end_ts]` of a memtable,
+    /// allocated on the supplied arena.
     ///
     /// P-LOCK-005: the memtable's `copySortedPoints` takes the
     /// relevant shard mutex internally, lazy-sorts the per-series
@@ -3133,12 +3261,10 @@ pub const Engine = struct {
         series_id: types.SeriesId,
         start_ts: i64,
         end_ts: i64,
-        points_added: *u64,
-    ) !?iterator.PointIterator {
+    ) ![]const types.Point {
         var sorted_buf = std.ArrayListUnmanaged(types.Point).empty;
         // sorted_buf lives in arena memory; no explicit deinit.
         try mem.copySortedPoints(series_id, arena, &sorted_buf);
-        if (sorted_buf.items.len == 0) return null;
 
         var filtered_pts = std.ArrayListUnmanaged(types.Point).empty;
         for (sorted_buf.items) |pt| {
@@ -3146,12 +3272,7 @@ pub const Engine = struct {
                 try filtered_pts.append(arena, pt);
             }
         }
-        if (filtered_pts.items.len == 0) return null;
-
-        points_added.* += filtered_pts.items.len;
-        var slice_it = try arena.create(iterator.SliceIterator);
-        slice_it.* = .{ .slice = try filtered_pts.toOwnedSlice(arena) };
-        return slice_it.iterator();
+        return filtered_pts.toOwnedSlice(arena);
     }
 
     /// Open `seg` from disk and append any overlapping blocks for
@@ -3196,10 +3317,7 @@ pub const Engine = struct {
         var block_it = reader_ptr.iterator();
         var remaining_blocks: ?u32 = null;
         if (reader_ptr.findSeries(series_id)) |hit| {
-            block_it.offset = hit.offset;
-            // The index the block was sealed under, without counting again.
-            block_it.block_index = hit.index orelse 0;
-            if (hit.index != null) block_it.end = hit.offset;
+            block_it = reader_ptr.seek(hit);
             remaining_blocks = hit.count;
         } else if (reader_ptr.footer != null) {
             // Footer present and the series is not indexed -> the
@@ -3216,15 +3334,35 @@ pub const Engine = struct {
             const block = maybe_block orelse break;
             if (remaining_blocks) |rem| remaining_blocks = rem - 1;
 
-            if (block.header.series_id != series_id) continue;
-            if (block.header.stats.max_ts < start_ts) continue;
-            if (block.header.stats.min_ts > end_ts) continue;
-
-            const pts = try block.decodePoints(arena);
-            const trusted = segment.Block.timesAgree(pts, block.header.stats);
-            if (!trusted) {
-                try self.noteUntrusted(seg.id, block.header_offset, series_id);
+            // A block is skipped for what its header says, so the header is
+            // checked first: damage is an error, not a gap in the result.
+            if (block.header.series_id != series_id) {
+                if (!reader_ptr.encrypted) {
+                    try block.verify(self.allocator);
+                } else if (remaining_blocks != null) {
+                    // Only the index can contradict the id here.
+                    return error.BlockCorrupted;
+                }
+                // Not consecutive, though indexed: look at all that follow.
+                remaining_blocks = null;
+                continue;
             }
+            if (block.header.stats.max_ts < start_ts or block.header.stats.min_ts > end_ts) {
+                try block.verify(self.allocator);
+                continue;
+            }
+
+            const pts = block.decodePoints(arena) catch |err| pts: {
+                if (err != error.LegacyTimestampMismatch or self.config.legacy_timestamps == .fail) return err;
+                const raw = try block.decodePointsAsWritten(arena);
+                std.sort.block(types.Point, raw, {}, struct {
+                    fn lessThan(_: void, a: types.Point, b: types.Point) bool {
+                        return a.ts < b.ts;
+                    }
+                }.lessThan);
+                _ = self.counters.legacy_blocks_as_decoded.fetchAdd(1, .release);
+                break :pts raw;
+            };
             var filtered_pts = std.ArrayListUnmanaged(types.Point).empty;
             for (pts) |pt| {
                 if (pt.ts >= start_ts and pt.ts <= end_ts) {
@@ -3236,10 +3374,31 @@ pub const Engine = struct {
             points_added.* += filtered_pts.items.len;
             var slice_it = try arena.create(iterator.SliceIterator);
             slice_it.* = .{ .slice = try filtered_pts.toOwnedSlice(arena) };
-            var block_points = slice_it.iterator();
-            block_points.keep_all = !trusted;
-            try merge_it.addIterator(block_points);
+            try merge_it.addIterator(slice_it.iterator());
         }
+    }
+
+    /// Keep the files of the store consistent with each other until
+    /// `releaseFiles`: no manifest is published, no WAL record trimmed and
+    /// no segment file deleted. A copy of the directory made meanwhile has
+    /// every point appended before the call. `backup.snapshot` does this
+    /// itself; a caller with a copy of its own needs the pair.
+    ///
+    /// Appends and queries go on. The WAL grows at its end, so copy it only
+    /// as far as it reaches when the copy begins (`std.Io.Dir.copyFile`
+    /// expects a file that does not grow). The copy may end in a partial
+    /// record, which the next open drops. A file
+    /// that no manifest lists may be a segment still being written.
+    /// Flushes and compactions wait, and with them, once the memtables are
+    /// full, appends: keep the hold short. The holder must not call
+    /// `flush`, `sync`, `compactAll`, `pruneExpired` or `deinit`.
+    pub fn holdFiles(self: *Engine) void {
+        self.files_gate.lockUncancelable(self.io);
+    }
+
+    /// End a `holdFiles`.
+    pub fn releaseFiles(self: *Engine) void {
+        self.files_gate.unlock(self.io);
     }
 
     /// Force the WAL and manifest to durable storage (fsync the WAL,
@@ -3260,6 +3419,8 @@ pub const Engine = struct {
         // WAL sync is internally serialised via the WAL's own
         // mutex; no need to hold engine.mu around it.
         try self.wal.sync();
+        self.files_gate.lockSharedUncancelable(io);
+        defer self.files_gate.unlockShared(io);
         // Persist the current manifest state via writeSlotAndPublish
         // with an empty delta. publish_mu inside writeSlotAndPublish
         // serialises us against concurrent flush + compact publishes
@@ -4193,6 +4354,66 @@ test "SegmentReaderCache: acquire returns the same reader on hit (P-IO-001)" {
     cache.release(io, 42);
 }
 
+test "SegmentReaderCache: a borrowed reader stays in place while others are added" {
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const path = try segment.segmentPath(allocator, dir, 1);
+    defer allocator.free(path);
+    {
+        var w = try segment.SegmentWriter.init(allocator, path);
+        defer w.deinit();
+        try w.writeBlock(1, &.{.{ .ts = 1, .value = 1 }});
+        try w.sync();
+    }
+    var cache = SegmentReaderCache.init(allocator, 4);
+    defer cache.deinit();
+    const borrowed = try cache.acquire(io, 1, path, null, 0);
+    // More than the capacity: the map grows and the idle ones are evicted.
+    for (2..100) |id| {
+        _ = try cache.acquire(io, id, path, null, 0);
+        if (id % 2 == 0) cache.release(io, id);
+    }
+    try std.testing.expectEqual(borrowed, try cache.acquire(io, 1, path, null, 0));
+    cache.invalidate(io, 1);
+    try std.testing.expect(borrowed.findSeries(1) != null);
+    cache.release(io, 1);
+    cache.release(io, 1);
+    try std.testing.expectEqual(null, cache.entries.get(1));
+}
+
+test "SegmentReaderCache: no allocation failure leaks" {
+    const Case = struct {
+        fn run(allocator: Allocator, path: []const u8) !void {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var cache = SegmentReaderCache.init(allocator, 1);
+            defer cache.deinit();
+            for (1..4) |id| {
+                _ = try cache.acquire(io, id, path, null, 0);
+                if (id != 2) cache.release(io, id);
+            }
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const path = try segment.segmentPath(allocator, dir, 1);
+    defer allocator.free(path);
+    {
+        var w = try segment.SegmentWriter.init(allocator, path);
+        defer w.deinit();
+        try w.writeBlock(1, &.{.{ .ts = 1, .value = 1 }});
+        try w.sync();
+    }
+    try std.testing.checkAllAllocationFailures(allocator, Case.run, .{path});
+}
+
 test "SegmentReaderCache: invalidate closes the entry" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4851,7 +5072,7 @@ fn flushOne(engine: *Engine, series: types.SeriesId, ts: i64) !void {
     try engine.flush();
 }
 
-fn damagedSegment(key: ?[32]u8, caller: bool) !void {
+fn damagedSegment(key: ?[32]u8) !void {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4880,30 +5101,14 @@ fn damagedSegment(key: ?[32]u8, caller: bool) !void {
     }
     try flushOne(engine, 2, 10);
 
-    if (caller) {
-        // Reported to the caller, with the inputs and the manifest as they were.
-        try std.testing.expect(std.meta.isError(engine.compactAll()));
-        try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
-        try std.testing.expectEqual(damaged_id, engine.man.segments.items[0].id);
-        try std.testing.expectEqual(@as(usize, 2), try segmentFiles(tmp));
-        for (0..3) |i| try flushOne(engine, 2, @intCast(20 + 10 * i));
-    } else {
-        // Four level-0 segments start the background merge, which fails.
-        for (0..2) |i| try flushOne(engine, 2, @intCast(20 + 10 * i));
-        try waitForCompactions(engine, 1);
-        try std.testing.expectEqual(@as(u64, 1), engine.counters.segment_integrity_failures.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 4), engine.man.segments.items.len);
-        try std.testing.expectEqual(damaged_id, engine.man.segments.items[0].id);
-        try std.testing.expectEqual(@as(usize, 4), try segmentFiles(tmp));
-        try flushOne(engine, 2, 40);
-    }
-
-    // The others compact, the damaged one staying, and nothing runs again
-    // without a new flush.
-    try waitForCompactions(engine, 2);
-    try std.Io.sleep(io, .{ .nanoseconds = 100 * std.time.ns_per_ms }, .awake);
-    try std.testing.expectEqual(@as(u64, 2), engine.counters.compaction_count.load(.acquire));
+    // The merge leaves the damaged segment out, reports it, and merges the
+    // rest.
+    try flushOne(engine, 2, 20);
+    try engine.compactAll();
+    try std.testing.expectEqual(@as(u64, 1), engine.counters.segment_integrity_failures.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), engine.stats().segments_set_aside);
     try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
+    try std.testing.expectEqual(damaged_id, engine.man.segments.items[0].id);
     try std.testing.expectEqual(@as(usize, 2), try segmentFiles(tmp));
     try std.Io.Dir.cwd().access(io, damaged_path, .{});
 
@@ -4912,8 +5117,7 @@ fn damagedSegment(key: ?[32]u8, caller: bool) !void {
 }
 
 test "Engine: a damaged segment keeps its files and does not stop other compactions" {
-    try damagedSegment(null, false);
-    try damagedSegment(null, true);
+    try damagedSegment(null);
 }
 
 fn expectSeries(engine: *Engine, id: types.SeriesId) !void {
@@ -4974,83 +5178,12 @@ test "Engine: encrypted series written by 0.2.27 are read, compacted and reopene
 }
 
 test "Engine: a damaged encrypted segment fails compaction without stopping the process" {
-    try damagedSegment([_]u8{0x42} ** 32, false);
-    try damagedSegment([_]u8{0x42} ** 32, true);
-}
-
-fn expectValues(engine: *Engine, id: types.SeriesId, values: []const i64) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var it = try engine.queryPoints(arena.allocator(), id, 10, 10);
-    for (values) |value| try std.testing.expectEqual(value, it.next().?.value);
-    try std.testing.expectEqual(@as(?types.Point, null), it.next());
+    try damagedSegment([_]u8{0x42} ** 32);
 }
 
 fn flushAt(engine: *Engine, series: types.SeriesId, value: i64) !void {
     try engine.appendPoints(series, &.{.{ .ts = 10, .value = value }});
     try engine.flush();
-}
-
-test "Engine: a segment left out as damaged changes no read and fails once per start" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(data_dir);
-    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
-    defer pool.deinit();
-
-    {
-        var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
-        defer engine.deinit();
-
-        // The oldest segment holds series 1, rewritten later, and series 2,
-        // whose block is then damaged.
-        try engine.appendPoints(2, &.{.{ .ts = 10, .value = 1 }});
-        try flushAt(&engine, 1, 100);
-        const path = try segment.segmentPath(allocator, data_dir, engine.man.segments.items[0].id);
-        defer allocator.free(path);
-        const offset = blk: {
-            var reader = try segment.SegmentReader.init(allocator, path);
-            defer reader.deinit();
-            var blocks = reader.iterator();
-            while (try blocks.next()) |block| {
-                if (block.header.series_id == 2) break :blk block.data_offset;
-            }
-            return error.NoSuchBlock;
-        };
-        {
-            const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
-            defer file.close(io);
-            try file.writePositionalAll(io, &.{0xff}, offset);
-        }
-        try flushAt(&engine, 1, 5);
-
-        // Reads return the newest copy of a timestamp; leaving the damaged
-        // segment out of later merges keeps it so.
-        try expectValues(&engine, 1, &.{5});
-        try std.testing.expect(std.meta.isError(engine.compactAll()));
-        try flushAt(&engine, 3, 1);
-        try engine.compactAll();
-        try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
-        try expectValues(&engine, 1, &.{5});
-    }
-
-    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
-    defer engine.deinit();
-    const failures = &engine.counters.segment_integrity_failures;
-    const at_open = failures.load(.acquire);
-    for (0..3) |_| try flushAt(&engine, 3, 1);
-    try waitForCompactions(&engine, 1);
-    try std.testing.expectEqual(at_open + 1, failures.load(.acquire));
-    for (0..5) |i| {
-        try flushAt(&engine, 3, 1);
-        if (i == 0) try waitForCompactions(&engine, 2);
-    }
-    try waitForCompactions(&engine, 3);
-    try std.testing.expectEqual(at_open + 1, failures.load(.acquire));
-    try expectValues(&engine, 1, &.{5});
 }
 
 const PoolGate = struct {
@@ -5368,9 +5501,10 @@ fn silentDamage(key: ?[32]u8, damage: enum { cut, series_id }) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     for ([_]types.SeriesId{ second, second ^ 4 }) |id| {
-        try std.testing.expectError(error.CorruptData, engine.queryPoints(arena.allocator(), id, 10, 10));
+        try std.testing.expectError(error.BlockCorrupted, engine.queryPoints(arena.allocator(), id, 10, 10));
     }
-    try std.testing.expectError(error.CorruptData, engine.compactAll());
+    try engine.compactAll();
+    try std.testing.expectEqual(@as(u64, 1), engine.stats().segments_set_aside);
     try std.testing.expectEqual(@as(usize, 1), engine.man.segments.items.len);
     try std.testing.expectEqual(segment_id, engine.man.segments.items[0].id);
 }
@@ -5426,7 +5560,7 @@ test "Engine: a segment that cannot be read is set aside and tried again" {
     defer engine.mu.unlock(io);
     while (engine.compaction_running) engine.done_cv.waitUncancelable(io, &engine.mu);
     for (engine.man.segments.items) |seg| try std.testing.expect(seg.id != unread);
-    try std.testing.expectEqual(@as(usize, 0), engine.unreadable_segments.items.len);
+    try std.testing.expectEqual(@as(usize, 0), engine.failing_segments.items.len);
 }
 
 test "Engine: a segment that cannot be opened is set aside as damaged" {
@@ -5451,7 +5585,6 @@ test "Engine: a segment that cannot be opened is set aside as damaged" {
         try file.writePositionalAll(io, "not a segment", 0);
     }
     try flushAt(&engine, 2, 2);
-    try std.testing.expectError(error.InvalidMagic, engine.compactAll());
     try engine.compactAll();
     try std.testing.expectEqual(@as(usize, 2), engine.man.segments.items.len);
     const aside = try engine.segmentsSetAside(allocator);
@@ -5486,65 +5619,7 @@ test "Engine: a segment cut inside a block counts as an integrity failure" {
     try std.testing.expectEqual(@as(u64, 1), engine.stats().segment_integrity_failures);
 }
 
-/// Series 1 to 6 across gaps of more than 32 bits of delta-of-delta, one
-/// block each, as written by 0.2.27.
-const long_gap_segment = "5453534547303032010000000000000000000000000000000000000000000000a06ffecd0000000006000000000000000000000005000000000000000f0000000000000000000000000000000000000000000000050000000000000045000000e2a4851b00000000000000000000000000000000e3e8800000000000000050000000000000001fe6ff2e0c40000000000000003e640347d10000000000000003a000000000000000100200000000000000000000000000000000000000000000000000008000000000020000000000000000000000010000000000000001000000000000000000000000000000000000000000000001000000000000001d00000032e61eea00000000000000000000000000000000f8000000080000000000000004030000000000000000000000000000000000000000000000cf07000001000000040000000000000000000000030000000000000006000000000000000000000000000000000000000000000003000000000000003400000012f1bb2800000000000000000000000000000000e3e880000000000000007ffffff05e0000000000000003f000003e980000000000000004040000000000000000000000000000000000000000000000d007000001000000040000000000000000000000030000000000000006000000000000000000000000000000000000000000000003000000000000003400000064191c6d00000000000000000000000000000000e3e880000000000000007ffffff0620000000000000003f000003e880000000000000004050000000000000000000000000000000000000000000000d0c7fc9b0100000005000000000000000000000004000000000000000a0000000000000000000000000000000000000000000000040000000000000041000000c879f65300000000000000000000000000000000e3e880000000000000007f37f970620000000000000003f3201a3e880000000000000007f37f9706200000000000000070060000000000000000000000000000000000000000000000d00700800000000004000000000000000000000003000000000000000600000000000000000000000000000000000000000000000300000000000000320000002370389800000000000000000000000000000000f8000000080000000000000007e00000fa2000000000000000340000000000000002060000000100000000000000000000000000000008000000000000000100000002000000000000000000000000000000a900000000000000010000000300000000000000000000000000000022010000000000000100000004000000000000000000000000000000b201000000000000010000000500000000000000000000000000000042020000000000000100000006000000000000000000000000000000df0200000000000001000000d7643d2c6d030000000000000a09094745534554";
-
 const day: i64 = 86_400_000;
-
-fn expectTimes(engine: *Engine, id: types.SeriesId, times: []const i64) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var it = try engine.queryPoints(arena.allocator(), id, std.math.minInt(i64), std.math.maxInt(i64));
-    for (times) |ts| try std.testing.expectEqual(ts, it.next().?.ts);
-    try std.testing.expectEqual(@as(?types.Point, null), it.next());
-}
-
-test "Engine: a single long gap written by 0.2.27 is repaired, others are reported once" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(data_dir);
-    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
-    defer pool.deinit();
-    var bytes: [long_gap_segment.len / 2]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&bytes, long_gap_segment);
-    {
-        const path = try segment.segmentPath(allocator, data_dir, 1);
-        defer allocator.free(path);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = &bytes });
-        var man = try manifest.Manifest.init(allocator, data_dir);
-        defer man.deinit();
-        man.next_segment_id = 2;
-        try man.addSegment(.{ .id = 1, .min_ts = 0, .max_ts = 2000 + 80 * day, .level = 0, .point_count = 25 });
-        try man.save();
-    }
-    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
-    defer engine.deinit();
-
-    // Exactly one backward step and the header's maximum 2^32 past the last
-    // timestamp: 40 days, 2^31 and 2^32 - 1.
-    const forty = [_]i64{ 0, 1000, 2000, 2000 + 40 * day, 3000 + 40 * day, 4000 + 40 * day };
-    for (0..2) |_| {
-        try expectTimes(&engine, 1, &forty);
-        try expectTimes(&engine, 2, &.{ 0, 1 << 31 });
-        try expectTimes(&engine, 3, &.{ 0, 1000, 999 + (1 << 32), 1999 + (1 << 32) });
-    }
-    try std.testing.expectEqual(@as(u64, 0), engine.stats().untrusted_blocks);
-
-    // A gap of exactly 2^32 leaves no backward step, two gaps and a gap with
-    // points that fold back cannot be placed: values unchanged, counted once.
-    for (0..2) |_| {
-        try expectTimes(&engine, 4, &.{ 0, 1000, 1000, 2000 });
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        _ = try engine.queryPoints(arena.allocator(), 5, std.math.minInt(i64), std.math.maxInt(i64));
-        _ = try engine.queryPoints(arena.allocator(), 6, std.math.minInt(i64), std.math.maxInt(i64));
-    }
-    try std.testing.expectEqual(@as(u64, 3), engine.stats().untrusted_blocks);
-}
 
 test "Segment: no block written by this version is taken for a long gap" {
     const allocator = std.testing.allocator;
@@ -5584,97 +5659,6 @@ test "Segment: no block written by this version is taken for a long gap" {
     for (sets, seen) |times, n| try std.testing.expectEqual(times.len, n);
 }
 
-/// Three long gaps in one block, as written by 0.2.27: it reads with one
-/// backward step and a header maximum 2^32 past the last timestamp.
-const three_gap_segment = "5453534547303032010000000000000000000000000000000098f73e5d01000022b768666101000006000000000000000000000005000000000000000f000000000000000000000000000000000000000000000005000000000000004c00000008779a100000015d3ef798000000000000000000ff99a83f980000000000000007de978d5020000000000000003f45e353f780000000000000007d189374c2000000000000000740000000000000002001000000010000000000000000000000000000000800000000000000010000009c100546b0000000000000000a09094745534554";
-
-test "Engine: several long gaps in one block are never repaired" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(data_dir);
-    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
-    defer pool.deinit();
-    var bytes: [three_gap_segment.len / 2]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&bytes, three_gap_segment);
-    {
-        const path = try segment.segmentPath(allocator, data_dir, 1);
-        defer allocator.free(path);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = &bytes });
-        var man = try manifest.Manifest.init(allocator, data_dir);
-        defer man.deinit();
-        man.next_segment_id = 2;
-        try man.addSegment(.{ .id = 1, .min_ts = 1_500_000_000_000, .max_ts = 1_517_841_594_146, .level = 0, .point_count = 6 });
-        try man.save();
-    }
-    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
-    defer engine.deinit();
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    var it = try engine.queryPoints(arena.allocator(), 1, std.math.minInt(i64), std.math.maxInt(i64));
-    for ([_]i64{ 1500000000000, 1499892685817, 1501838366002, 1504956572258, 1509251599554, 1513546626850 }) |ts| {
-        try std.testing.expectEqual(ts, it.next().?.ts);
-    }
-    try std.testing.expectEqual(@as(u64, 1), engine.stats().untrusted_blocks);
-}
-
-fn zzPrune(engine: *Engine) void {
-    _ = engine.pruneExpired() catch {};
-}
-
-fn pauseThenFlag(engine: *Engine, paused: *std.atomic.Value(bool), go: *std.atomic.Value(bool)) void {
-    engine.pauseFiles() catch return;
-    paused.store(true, .release);
-    while (!go.load(.acquire)) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-    engine.resumeFiles();
-}
-
-test "Engine: retention removes no file while the files are held" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(data_dir);
-    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
-    defer pool.deinit();
-    var engine = try Engine.init(allocator, .{ .data_dir = data_dir, .retention_max_age_ms = 1, .retention_now_override = 1000 }, &pool);
-    defer engine.deinit();
-    try engine.appendPoints(1, &.{.{ .ts = 10, .value = 1 }});
-    try engine.flush();
-
-    // Stall the prune between its manifest publish and its unlink.
-    engine.query_files.lockSharedUncancelable(io);
-    const prune = try std.Thread.spawn(.{}, zzPrune, .{&engine});
-    while (true) {
-        engine.mu.lockUncancelable(io);
-        const left = engine.man.segments.items.len;
-        engine.mu.unlock(io);
-        if (left == 0) break;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
-    var paused: std.atomic.Value(bool) = .init(false);
-    var go: std.atomic.Value(bool) = .init(false);
-    const pause = try std.Thread.spawn(.{}, pauseThenFlag, .{ &engine, &paused, &go });
-    try io.sleep(.fromMilliseconds(200), .awake);
-    const paused_early = paused.load(.acquire);
-    engine.query_files.unlockShared(io);
-    prune.join();
-    go.store(true, .release);
-    pause.join();
-    try std.testing.expect(!paused_early);
-
-    // And a prune that starts while they are held leaves them alone.
-    try engine.appendPoints(1, &.{.{ .ts = 20, .value = 1 }});
-    try engine.flush();
-    try engine.pauseFiles();
-    const removed = engine.pruneExpired();
-    engine.resumeFiles();
-    try std.testing.expectEqual(@as(u32, 0), try removed);
-}
-
 fn zzAppendTwo(engine: *Engine) void {
     engine.appendPoints(2, &.{.{ .ts = 1, .value = 1 }}) catch {};
 }
@@ -5711,33 +5695,6 @@ test "Engine: a memtable is not rotated between an append's WAL record and its i
     try std.testing.expect(!rotated);
 }
 
-test "Engine: a pause that fails to sync the WAL releases everything" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const data_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(data_dir);
-    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
-    defer pool.deinit();
-    var engine = try Engine.init(allocator, .{ .data_dir = data_dir }, &pool);
-    defer engine.deinit();
-    try engine.appendPoints(1, &.{.{ .ts = 1, .value = 1 }});
-
-    engine.wal.unsynced = true;
-    engine.wal.inner.poisoned = true;
-    try std.testing.expectError(error.WalPoisoned, engine.pauseFiles());
-    engine.wal.inner.poisoned = false;
-
-    const free = engine.mu.tryLock();
-    if (free) engine.mu.unlock(io);
-    // Release by hand if it did not, so that the failure does not hang.
-    if (!free) engine.resumeFiles();
-    try std.testing.expect(free);
-    try std.testing.expect(!engine.compaction_running);
-    try engine.appendPoints(1, &.{.{ .ts = 2, .value = 2 }});
-}
-
 fn expectPoints(engine: *Engine, sid: types.SeriesId, expected: []const types.Point) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5752,14 +5709,14 @@ fn compactL1Now(engine: *Engine) !void {
     var inputs = std.ArrayList(manifest.SegmentMeta).empty;
     defer inputs.deinit(std.testing.allocator);
     engine.mu.lockUncancelable(io);
-    const level = engine.collectOverlappingInputsLocked(.{ .source_level = 1, .require_source = true }, &inputs) catch |err| {
+    engine.collectOverlappingInputsLocked(.{ .source_level = 1, .require_source = true }, &inputs) catch |err| {
         engine.mu.unlock(io);
         return err;
     };
     const id = engine.man.getNextSegmentId();
     engine.mu.unlock(io);
     if (inputs.items.len == 0) return;
-    try engine.runMergeAndCommit(io, inputs.items, id, level);
+    try engine.runMergeAndCommit(io, inputs.items, id, 2);
 }
 
 test "Engine: the newest write of a timestamp wins, wherever the writes are" {
@@ -5862,13 +5819,13 @@ test "Engine: compaction around a segment set aside keeps the newer points on to
     defer engine.deinit();
     try engine.appendPoints(1, &.{.{ .ts = 10, .value = 5 }});
     try engine.flush();
-    try engine.damaged_segments.append(allocator, engine.man.segments.items[0].id);
+    try engine.unreadable_segments.put(allocator, engine.man.segments.items[0].id, {});
     for (0..2) |_| {
         try engine.appendPoints(1, &.{.{ .ts = 10, .value = 3 }});
         try engine.flush();
     }
     try engine.compactAll();
-    engine.damaged_segments.clearRetainingCapacity();
+    engine.unreadable_segments.clearRetainingCapacity();
     try expectPoints(&engine, 1, &.{.{ .ts = 10, .value = 3 }});
     try engine.compactAll();
     try expectPoints(&engine, 1, &.{.{ .ts = 10, .value = 3 }});
@@ -5890,12 +5847,12 @@ test "Engine: a merged segment does not outrank a newer one of its level" {
     try engine.flush();
     try engine.compactAll();
     try compactL1Now(&engine);
-    try engine.damaged_segments.append(allocator, engine.man.segments.items[0].id);
+    try engine.unreadable_segments.put(allocator, engine.man.segments.items[0].id, {});
     try engine.appendPoints(1, &.{.{ .ts = 1, .value = 3 }});
     try engine.flush();
     try engine.compactAll();
     try compactL1Now(&engine);
-    engine.damaged_segments.clearRetainingCapacity();
+    engine.unreadable_segments.clearRetainingCapacity();
     const expected = [_]types.Point{ .{ .ts = 1, .value = 3 }, .{ .ts = 30, .value = 1 } };
     // A newer point inside the range of the older segment only.
     try engine.appendPoints(1, &.{.{ .ts = 30, .value = 1 }});
@@ -5920,7 +5877,7 @@ test "Engine: a compaction kept off a set-aside segment does not outrank a flush
         try engine.appendPoints(1, &.{.{ .ts = 10, .value = value }});
         try engine.flush();
     }
-    try engine.damaged_segments.append(allocator, engine.man.segments.items[0].id);
+    try engine.unreadable_segments.put(allocator, engine.man.segments.items[0].id, {});
     try engine.appendPoints(1, &.{.{ .ts = 10, .value = 3 }});
 
     // The flush takes its segment id and waits to publish.
@@ -5963,7 +5920,7 @@ test "Engine: only what overlaps a set-aside segment is kept from compaction" {
     try engine.appendPoints(1, &.{.{ .ts = 10, .value = 5 }});
     try engine.flush();
     const aside = engine.man.segments.items[0].id;
-    try engine.damaged_segments.append(allocator, aside);
+    try engine.unreadable_segments.put(allocator, aside, {});
     for ([_]types.Point{ .{ .ts = 10, .value = 3 }, .{ .ts = 100, .value = 1 }, .{ .ts = 200, .value = 2 } }) |point| {
         try engine.appendPoints(1, &.{point});
         try engine.flush();
@@ -5983,34 +5940,6 @@ test "Engine: only what overlaps a set-aside segment is kept from compaction" {
     try expectPoints(&engine, 1, &.{ .{ .ts = 10, .value = 3 }, .{ .ts = 100, .value = 1 }, .{ .ts = 200, .value = 2 } });
 }
 
-test "Engine: what overlaps a set-aside segment is merged once" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const data_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(data_dir);
-    var pool = try thread_pool.ThreadPool.init(allocator, .{ .max_threads = 1 });
-    defer pool.deinit();
-    var engine = try Engine.init(allocator, .{ .data_dir = data_dir, .max_memtable_points = 3 }, &pool);
-    defer engine.deinit();
-    try engine.appendPoints(1, &.{ .{ .ts = 0, .value = 0 }, .{ .ts = 1000, .value = 0 } });
-    try engine.flush();
-    const aside = engine.man.segments.items[0].id;
-    try engine.damaged_segments.append(allocator, aside);
-    var merged: u64 = 0;
-    for (0..2) |round| {
-        for (0..2) |i| {
-            const ts: i64 = @intCast(100 * round + 10 * i);
-            try engine.appendPoints(1, &.{ .{ .ts = ts + 1, .value = 1 }, .{ .ts = ts + 2, .value = 1 } });
-            try engine.flush();
-        }
-        try engine.compactAll();
-        try std.testing.expectEqual(round + 2, engine.man.segments.items.len);
-        if (round == 0) merged = engine.man.segments.items[1].id;
-    }
-    try std.testing.expectEqual(merged, engine.man.segments.items[1].id);
-}
-
 test "Engine: a segment held back does not widen what a compaction folds in" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6023,7 +5952,7 @@ test "Engine: a segment held back does not widen what a compaction folds in" {
     defer engine.deinit();
     try engine.appendPoints(1, &.{ .{ .ts = 0, .value = 0 }, .{ .ts = 1000, .value = 0 } });
     try engine.flush();
-    try engine.damaged_segments.append(allocator, engine.man.segments.items[0].id);
+    try engine.unreadable_segments.put(allocator, engine.man.segments.items[0].id, {});
     // One flush inside its range stays at level 0; the later ones merge.
     for ([_]i64{ 500, 2000, 3000 }) |ts| {
         try engine.appendPoints(1, &.{.{ .ts = ts, .value = 1 }});

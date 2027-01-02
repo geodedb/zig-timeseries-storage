@@ -11,9 +11,6 @@ const fs_perm = @import("fs_perm.zig");
 pub const PointIterator = struct {
     ptr: *anyopaque,
     nextFn: *const fn (ptr: *anyopaque) ?types.Point,
-    /// Its points that share a timestamp are all returned: their timestamps
-    /// cannot be trusted to say that they are one point.
-    keep_all: bool = false,
 
     pub fn next(self: PointIterator) ?types.Point {
         return self.nextFn(self.ptr);
@@ -49,8 +46,6 @@ pub const SliceIterator = struct {
     }
 };
 
-/// The points of one segment file as stored: every copy of a timestamp that a
-/// block written by 0.2.27 holds is returned. `Engine.queryPoints` returns one.
 pub const SegmentIterator = struct {
     allocator: Allocator,
     reader: segment.SegmentReader,
@@ -77,18 +72,21 @@ pub const SegmentIterator = struct {
         const reader = try segment.SegmentReader.init(allocator, path);
         // Both v2 and v3 segment magics are the same length (8).
         var start_offset: u64 = segment.SEGMENT_MAGIC.len;
+        var start_index: u32 = 0;
         var remaining: ?u32 = null;
         if (reader.findSeries(series_id)) |hit| {
             // Jump directly to the first block belonging to this
             // series. The footer's `count` bounds the scan so we stop
             // as soon as the series' consecutive run ends.
             start_offset = hit.offset;
+            start_index = hit.block_index;
             remaining = hit.count;
         }
         return .{
             .allocator = allocator,
             .reader = reader,
             .offset = start_offset,
+            .block_index = start_index,
             .series_id = series_id,
             .start_ts = start_ts,
             .end_ts = end_ts,
@@ -173,19 +171,17 @@ pub const SegmentIterator = struct {
 ///
 /// ## Ordering contract
 ///
-/// `next()` returns one point per timestamp, in ascending order. Iterators are
-/// added oldest writes first, and each yields its points in ascending `ts`
-/// with a later write after an earlier one. Of the points that share a
-/// timestamp the last one is returned: the newest write. Every point of a
-/// `keep_all` iterator is returned as well, before that one, and neither hides
-/// another nor is hidden.
+/// `next()` returns one point per timestamp, in ascending order: the
+/// newest. Iterators are added from the oldest to the newest source, and
+/// each yields points with the same timestamp from the oldest to the
+/// newest, so that is the last point of the iterator added last.
 ///
 /// ## Implementation
 ///
 /// Previously `next()` was an O(K) linear scan of the per-stream
 /// heads, called once per emitted point. The current implementation
 /// uses a binary min-heap (`std.PriorityQueue`) keyed by
-/// `(ts, value, iter_index)`, giving O(log K) per `next()`. For
+/// `(ts, iter_index)`, giving O(log K) per `next()`. For
 /// K = 4 (the L0 compaction default) the change is marginal; at
 /// K = 10-100 (broader compaction fan-in or multi-segment queries)
 /// it materially improves the merge cost.
@@ -219,21 +215,15 @@ pub const MergeIterator = struct {
     allocator: Allocator,
     iters: std.ArrayListUnmanaged(PointIterator),
     heap: HeapType,
-    /// Points passed over so far for a newer write of their timestamp, so
-    /// that a caller can account for every point the sources hold.
-    superseded: u64 = 0,
 
     const HeapEntry = struct {
         point: types.Point,
         iter_index: u32,
-        keep_all: bool,
     };
 
     fn compareHeap(_: void, a: HeapEntry, b: HeapEntry) std.math.Order {
         if (a.point.ts != b.point.ts) return std.math.order(a.point.ts, b.point.ts);
-        // Points that are all returned come first; then the older iterator
-        // first, so that the newer one is popped last.
-        if (a.keep_all != b.keep_all) return if (a.keep_all) .lt else .gt;
+        // Oldest source first, so that `next` meets the newest last.
         return std.math.order(a.iter_index, b.iter_index);
     }
 
@@ -267,6 +257,7 @@ pub const MergeIterator = struct {
     /// against a real allocator rather than an arena.
     pub fn initCapacity(allocator: Allocator, hint: u32) !MergeIterator {
         var iters: std.ArrayListUnmanaged(PointIterator) = .empty;
+        errdefer iters.deinit(allocator);
         try iters.ensureTotalCapacity(allocator, hint);
         var heap = HeapType.empty;
         try heap.ensureTotalCapacity(allocator, hint);
@@ -300,39 +291,38 @@ pub const MergeIterator = struct {
         self.iters.appendAssumeCapacity(it);
 
         if (head) |pt| {
-            try self.heap.push(self.allocator, .{ .point = pt, .iter_index = idx, .keep_all = it.keep_all });
+            try self.heap.push(self.allocator, .{ .point = pt, .iter_index = idx });
         }
     }
 
     pub fn next(self: *MergeIterator) ?types.Point {
-        var result = self.pop() orelse return null;
-        while (!result.keep_all) {
-            const head = self.heap.peek() orelse break;
-            if (head.point.ts != result.point.ts) break;
-            result = self.pop() orelse break;
-            self.superseded += 1;
+        var newest = self.popPoint() orelse return null;
+        while (self.heap.peek()) |head| {
+            if (head.point.ts != newest.ts) break;
+            newest = self.popPoint().?;
         }
-        return result.point;
+        return newest;
     }
 
-    fn pop(self: *MergeIterator) ?HeapEntry {
+    fn popPoint(self: *MergeIterator) ?types.Point {
         const top = self.heap.pop() orelse return null;
+        const result = top.point;
 
         // Advance the owning iterator and push its new head back.
         // If exhausted, the iterator just drops out of the heap.
         if (self.iters.items[top.iter_index].next()) |new_head| {
-            self.heap.push(self.allocator, .{ .point = new_head, .iter_index = top.iter_index, .keep_all = top.keep_all }) catch {
+            self.heap.push(self.allocator, .{ .point = new_head, .iter_index = top.iter_index }) catch {
                 // OOM on push: we already popped the result point,
                 // so returning it is still correct. Subsequent
                 // `next()` calls will skip this iterator (its head
                 // is lost). This is a degraded-mode behaviour but
                 // not a correctness violation for the point we are
                 // about to return.
-                return top;
+                return result;
             };
         }
 
-        return top;
+        return result;
     }
 
     pub fn iterator(self: *MergeIterator) PointIterator {
@@ -503,10 +493,11 @@ test "MergeIterator: initCapacity preserves K=10 ordering contract (ENT-001)" {
     try std.testing.expectEqual(@as(usize, K * N), produced);
 }
 
-test "MergeIterator: one point for a repeated timestamp, from the last-added iterator" {
+test "MergeIterator: one point per timestamp, the newest" {
     const allocator = std.testing.allocator;
-    const older = [_]types.Point{.{ .ts = 100, .value = 7 }};
-    const newer = [_]types.Point{ .{ .ts = 100, .value = 9 }, .{ .ts = 100, .value = 2 } };
+
+    const older = [_]types.Point{ .{ .ts = 100, .value = 7 }, .{ .ts = 100, .value = 9 }, .{ .ts = 101, .value = 1 } };
+    const newer = [_]types.Point{ .{ .ts = 100, .value = 8 }, .{ .ts = 100, .value = 2 } };
 
     var it_first = SliceIterator{ .slice = &older };
     var it_second = SliceIterator{ .slice = &newer };
@@ -516,28 +507,9 @@ test "MergeIterator: one point for a repeated timestamp, from the last-added ite
     try merger.addIterator(it_first.iterator());
     try merger.addIterator(it_second.iterator());
 
-    try std.testing.expectEqual(@as(?types.Point, .{ .ts = 100, .value = 2 }), merger.next());
-    try std.testing.expectEqual(@as(u64, 2), merger.superseded);
+    try std.testing.expectEqual(types.Point{ .ts = 100, .value = 2 }, merger.next().?);
+    try std.testing.expectEqual(types.Point{ .ts = 101, .value = 1 }, merger.next().?);
     try std.testing.expect(merger.next() == null);
-}
-
-test "MergeIterator: a point of an untrusted block neither hides nor is hidden" {
-    const allocator = std.testing.allocator;
-    var first = SliceIterator{ .slice = &.{.{ .ts = 100, .value = 1 }} };
-    var untrusted = SliceIterator{ .slice = &.{ .{ .ts = 100, .value = 2 }, .{ .ts = 100, .value = 4 } } };
-    var last = SliceIterator{ .slice = &.{.{ .ts = 100, .value = 3 }} };
-
-    var merger = MergeIterator.init(allocator);
-    defer merger.deinit();
-    try merger.addIterator(first.iterator());
-    var kept = untrusted.iterator();
-    kept.keep_all = true;
-    try merger.addIterator(kept);
-    try merger.addIterator(last.iterator());
-
-    for ([_]i64{ 2, 4, 3 }) |value| try std.testing.expectEqual(value, merger.next().?.value);
-    try std.testing.expect(merger.next() == null);
-    try std.testing.expectEqual(@as(u64, 1), merger.superseded);
 }
 
 test "MergeIterator: empty and single-stream cases" {
